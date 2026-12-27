@@ -181,5 +181,8 @@ void display_own_shader_cache();
 /* True while the stage chosen in video.vertex_stage cannot run on this session's graphics card
  * and another one runs in its place: the settings page says so beside the option. */
 bool display_vertex_stage_replaced();
+/* True once this session has left the per-pixel lighting or the dynamic shadows out because the graphics driver
+ * crashes on them (zr_gpu_lighting_refused): the settings page says so beside those options. */
+bool display_lighting_refused();
 
 #endif

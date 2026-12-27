@@ -148,6 +148,7 @@ static SavesTarget saves_target(const GameMenu *m) {
     target.main_pack = [m](const ZGameModule *game) {
         return m->save_context.game && game == m->save_context.game ? m->save_context.main_pack : std::string();
     };
+    target.game_runs = true;
     return target;
 }
 

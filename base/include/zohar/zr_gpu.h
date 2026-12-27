@@ -642,7 +642,8 @@ void zr_gpu_last_failure(ZrGpuFailure *out);
 /* Creates the device. With a native window the device can present. With null it is headless.
  * Null when the machine cannot run the renderer (see zr_gpu_last_failure). */
 ZrGpuDevice *zr_gpu_create(const ZpNativeHandle *native_window, int width, int height, int backend_preference);
-/* The same for a program that shows menus only: without the timers of the passes. Their results are read
+/* The same for a program that shows menus only: without the timers of the passes and without the test of the
+ * upload rate. The timers' results are read
  * back from the card, and for the first buffer that is read back the graphics library takes 64 MiB of
  * the program's memory. */
 ZrGpuDevice *zr_gpu_create_for_menus(const ZpNativeHandle *native_window, int width, int height,
@@ -844,6 +845,19 @@ bool zr_gpu_outputs_supported(ZrGpuDevice *d, int outputs);
 /* Whether the device can draw with per-pixel lighting (ZrGpuPipelineDesc.lighting): it tries a
  * pipeline once. */
 bool zr_gpu_lighting_supported(ZrGpuDevice *d);
+/* Whether the lighting, or the shadow maps that need it, is left out because the graphics driver crashes on its
+ * programs or fails with them: it did in earlier starts (ztrial.h), or it is one that is known to. After the question
+ * above. */
+bool zr_gpu_lighting_refused(ZrGpuDevice *d);
+/* Whether a driver is known to crash on them, by the adapter's name and the driver's own words. */
+bool zr_gpu_lighting_known_bad(const char *adapter, const char *driver);
+/* Whether smoke, dust and the like fade where they meet the scene, which the original does not do. Not on PowerVR's
+ * Rogue chips: the driver's compiler ends the program on that shader (libufwriter.so), and each such draw starts a new
+ * pass, which costs them the most. ZOHAR_SOFT_PARTICLES=0 or 1 overrides it. */
+bool zr_gpu_soft_particles(const ZrGpuDevice *d);
+/* Whether the vertex stage on the graphics card (zr_scene_set_vertex_stage) is known to fail its self test there, or
+ * would be compiled anew at every start, so that its programs, the slowest of all to build, are not even made. ZOHAR_VERTEX_STAGE_TRY=1 makes them all the same. */
+bool zr_gpu_vertex_stage_known_bad(const char *adapter);
 /* Whether draws with a second layer (ZrGpuPipelineDesc.second) give what two draws give on this
  * device. The first call finds out: it draws a pattern of opaque strips with additive second strips
  * both ways and finds the rule by which the card turns a color into the whole levels of the target
@@ -1008,8 +1022,8 @@ typedef struct ZrGpuStats {
     uint32_t textures;                                 /* textures that exist at the present */
     uint64_t texture_bytes;                            /* their size */
     uint64_t buffer_bytes;                             /* size of the layer's own buffers */
-    /* Measured once at device creation: the rate of one upload of a few megabytes through the
-     * path the frames use, in MiB per second. */
+    /* Measured once at the creation of a device for a game, 0 for menus: the rate of the faster of two uploads of
+     * a few megabytes through the path the frames use, in MiB per second. */
     uint32_t upload_rate_mib_s;
     uint64_t texture_write_bytes; /* texture pixels uploaded */
     /* Of vertex_bytes and index_bytes, the bytes not sent because the buffer already held them
@@ -1070,8 +1084,8 @@ typedef struct ZrGpuUploadTiming {
     uint64_t writes, bytes, ns;
 } ZrGpuUploadTiming;
 void zr_gpu_upload_timing(ZrGpuUploadTiming *out);
-/* The rate of the upload probe of the last device created (ZrGpuStats.upload_rate_mib_s), at
- * least 1 once a device exists, 0 before. A single write timed on a device that nothing uses
+/* The rate of the upload probe of the last device created for a game (ZrGpuStats.upload_rate_mib_s), at
+ * least 1 once there was one, 0 before. The faster of two writes timed on a device that nothing uses
  * yet: the speed of the upload memory itself. Safe from any thread. */
 uint32_t zr_gpu_upload_probe_mib_s(void);
 /* Before the program ends: the compiled shaders of this run are on the disk when it returns, where the program

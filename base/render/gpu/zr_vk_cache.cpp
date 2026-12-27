@@ -1,4 +1,5 @@
 #include "zr_vk_cache.h"
+#include "zr_vk_driver.h"
 
 #include "zohar/zlog.h"
 #include "zohar/zp.h"
@@ -24,6 +25,7 @@
 #include <string>
 #include <system_error>
 #include <thread>
+#include <unordered_map>
 #include <vector>
 
 /* The linker's names for the function that --wrap=dlsym replaces. */
@@ -84,6 +86,7 @@ std::atomic<PFN_vkCreateDevice> g_create_device{nullptr};
 std::atomic<PFN_vkDestroyDevice> g_destroy_device{nullptr};
 std::atomic<PFN_vkCreateGraphicsPipelines> g_graphics{nullptr};
 std::atomic<PFN_vkCreateComputePipelines> g_compute{nullptr};
+std::atomic<PFN_vkResetCommandPool> g_reset_pool{nullptr};
 
 int log_channel() {
     static const int channel = zlog_channel("gpu");
@@ -240,6 +243,19 @@ void saver_main(Cache *c) {
     }
 }
 
+/* Whether the driver cannot be given back what it compiled. PowerVR's for the Rogue chips takes the data, and then the
+ * programs do other things than they did (seen on a GE8300 with driver 1.11, Umidigi A3S, at every start but the
+ * first): letters as brown blocks, areas black or as noise, a crash in the driver, or a program that never ends. That
+ * one stops the graphics chip, and the whole phone with it, until the system gives up on it. A file for each pipeline
+ * alone did not help, so there is none: the programs are compiled at every start. ZOHAR_VK_CACHE_FILE=0 or 1 overrides
+ * it. */
+bool no_file(const VkPhysicalDeviceProperties &p) {
+    constexpr uint32_t kPowerVr = 0x1010;
+    if (const char *env = std::getenv("ZOHAR_VK_CACHE_FILE"))
+        return !std::strcmp(env, "0");
+    return p.vendorID == kPowerVr && std::strstr(p.deviceName, "Rogue");
+}
+
 /* Makes the cache of a new device. Without one the program runs as it would have. */
 void begin(VkPhysicalDevice physical, VkDevice device) {
     const PFN_vkGetInstanceProcAddr instance_proc = g_instance_proc.load();
@@ -280,15 +296,23 @@ void begin(VkPhysicalDevice physical, VkDevice device) {
         std::filesystem::create_directories(folder, ec);
         if (!ec) {
             c->path = folder + "/" + g_name + ".vkcache";
-            if (read_mark(c->path) >= kBadStarts) {
+            if (no_file(p)) {
+                remove_file(c->path);
+                remove_file(mark_path(c->path));
+                c->path.clear();
+                zlog_write(log_channel(), ZLOG_INFO,
+                           "saved shaders: none, this graphics driver cannot use its own again: they are compiled at "
+                           "every start");
+            } else if (read_mark(c->path) >= kBadStarts) {
                 zlog_write(log_channel(), ZLOG_WARN,
                            "saved shaders: the program ended early with them %d times in a row; they are thrown away",
                            kBadStarts);
                 remove_file(c->path);
                 remove_file(mark_path(c->path));
             }
-            data = read_cache(c->path, c->header);
-            if (data.empty())
+            if (!c->path.empty())
+                data = read_cache(c->path, c->header);
+            if (!c->path.empty() && data.empty())
                 remove_file(mark_path(c->path)); /* it was that of a file that is gone */
         }
     }
@@ -313,10 +337,10 @@ void begin(VkPhysicalDevice physical, VkDevice device) {
         return;
     }
     c->saved_size = data.size();
-    if (data.empty())
+    if (data.empty() && !c->path.empty())
         zlog_write(log_channel(), ZLOG_INFO, "saved shaders: none yet for %s, they are compiled and saved",
                    g_name.c_str());
-    else
+    else if (!data.empty())
         zlog_write(log_channel(), ZLOG_INFO, "saved shaders: %.1f MiB loaded for %s, %.0f ms",
                    static_cast<double>(data.size()) / 1048576.0, g_name.c_str(),
                    std::chrono::duration<double, std::milli>(Clock::now() - start).count());
@@ -350,6 +374,32 @@ Cache *cache_for(VkDevice device, VkPipelineCache given) {
     return c && c->device == device ? c : nullptr;
 }
 
+/* Pipelines with which PowerVR's driver ends the program when it is given a cache, so that they are made without one
+ * there. Seen on a GE8300 with driver 1.11 (Umidigi A3S):
+ * - without a fragment stage (those that draw depth alone), found in a cache loaded from a file: the driver reads the
+ *   missing stage, at every start but the first;
+ * - with a color slot that the pass does not use (gaps between the extra outputs), which the library gives an empty
+ *   write mask. With reflections, occlusion or dynamic shadows on, that is most of the scene's programs, and they are
+ *   compiled at every start there: slow, but it starts.
+ * On the Rogue chips, which load no file any more, only the second case still matters. */
+bool crashes_from_cache(const Cache *c, uint32_t n, const VkGraphicsPipelineCreateInfo *infos) {
+    constexpr uint32_t kPowerVr = 0x1010;
+    if (c->header.vendor != kPowerVr)
+        return false;
+    for (uint32_t i = 0; i < n; i++) {
+        bool fragment = false;
+        for (uint32_t k = 0; k < infos[i].stageCount; k++)
+            fragment = fragment || infos[i].pStages[k].stage == VK_SHADER_STAGE_FRAGMENT_BIT;
+        const VkPipelineColorBlendStateCreateInfo *color = infos[i].pColorBlendState;
+        bool unused = false;
+        for (uint32_t k = 0; color && k < color->attachmentCount; k++)
+            unused = unused || color->pAttachments[k].colorWriteMask == 0;
+        if (!fragment || unused)
+            return true;
+    }
+    return false;
+}
+
 void count(Cache *c, VkResult result, uint32_t pipelines, Clock::time_point start) {
     if (!c || result != VK_SUCCESS)
         return;
@@ -362,6 +412,8 @@ VKAPI_ATTR VkResult VKAPI_CALL create_graphics(VkDevice device, VkPipelineCache 
                                                const VkGraphicsPipelineCreateInfo *infos,
                                                const VkAllocationCallbacks *allocator, VkPipeline *out) {
     Cache *c = cache_for(device, cache);
+    if (c && crashes_from_cache(c, n, infos))
+        c = nullptr;
     const auto start = Clock::now();
     const VkResult result = g_graphics.load()(device, c ? c->handle : cache, n, infos, allocator, out);
     count(c, result, n, start);
@@ -378,8 +430,39 @@ VKAPI_ATTR VkResult VKAPI_CALL create_compute(VkDevice device, VkPipelineCache c
     return result;
 }
 
+/* The library has a pool for each list of commands under way. It uses them again and again and never frees one, and
+ * after a plain reset the driver keeps the memory of each: for every one of its command buffers the most it ever took.
+ * On a Mali that added up to 48 MB more with each minute of play. So a pool gives its memory back once in so many
+ * resets (about four seconds of play). ZOHAR_POOL_RELEASE overrides the number, 0 for never. */
+constexpr int kReleaseEvery = 60;
+/* Never destroyed: the render thread may still finish a frame while the process ends. */
+std::mutex &g_pools_mutex = *new std::mutex;
+/* The resets of each since it last gave its memory back. */
+std::unordered_map<VkCommandPool, int> &g_pools = *new std::unordered_map<VkCommandPool, int>;
+
+VKAPI_ATTR VkResult VKAPI_CALL reset_pool(VkDevice device, VkCommandPool pool, VkCommandPoolResetFlags flags) {
+    static const int every = [] {
+        const char *env = std::getenv("ZOHAR_POOL_RELEASE");
+        return env ? std::atoi(env) : kReleaseEvery;
+    }();
+    if (every > 0) {
+        std::lock_guard<std::mutex> lock(g_pools_mutex);
+        /* Not all at once: each new pool starts a little further on. */
+        const auto [at, added] = g_pools.try_emplace(pool, static_cast<int>(g_pools.size()) * 37 % every);
+        if (++at->second >= every) {
+            at->second = 0;
+            flags |= VK_COMMAND_POOL_RESET_RELEASE_RESOURCES_BIT;
+        }
+    }
+    return g_reset_pool.load()(device, pool, flags);
+}
+
 VKAPI_ATTR void VKAPI_CALL destroy_device(VkDevice device, const VkAllocationCallbacks *allocator) {
     end(device);
+    {
+        std::lock_guard<std::mutex> lock(g_pools_mutex);
+        g_pools.clear();
+    }
     g_destroy_device.load()(device, allocator);
 }
 
@@ -412,6 +495,8 @@ PFN_vkVoidFunction ours(const char *name, PFN_vkVoidFunction driver) {
         return instead(driver, g_graphics, &create_graphics);
     if (!std::strcmp(name, "vkCreateComputePipelines"))
         return instead(driver, g_compute, &create_compute);
+    if (!std::strcmp(name, "vkResetCommandPool"))
+        return instead(driver, g_reset_pool, &reset_pool);
     if (!std::strcmp(name, "vkDestroyDevice"))
         return instead(driver, g_destroy_device, &destroy_device);
     if (!std::strcmp(name, "vkGetDeviceProcAddr"))
@@ -443,6 +528,10 @@ void *__wrap_dlsym(void *handle, const char *name) {
     void *found = __real_dlsym(handle, name);
     if (!found || !name || std::strcmp(name, "vkGetInstanceProcAddr") != 0)
         return found;
+    /* With a driver of the player's choice everything goes through the library that has it. */
+    if (void *other = zr_vk_driver::library())
+        if (void *theirs = __real_dlsym(other, name))
+            found = theirs;
     g_instance_proc.store(reinterpret_cast<PFN_vkGetInstanceProcAddr>(found));
     return reinterpret_cast<void *>(&instance_proc);
 }
@@ -465,14 +554,14 @@ void zr_vk_cache::save_soon(bool good) {
     c->wake.notify_all();
 }
 
-void zr_vk_cache::save_now() {
+void zr_vk_cache::save_now(bool good) {
     std::lock_guard<std::mutex> lock(g_mutex);
     Cache *c = g_cache.load();
     if (!c || !c->saver.joinable())
         return;
     std::unique_lock<std::mutex> hold(c->mutex);
     const uint64_t mine = ++c->asked;
-    c->good = true;
+    c->good = c->good || good;
     c->wake.notify_all();
     c->done.wait_for(hold, std::chrono::seconds(3), [c, mine]() { return c->answered >= mine; });
 }

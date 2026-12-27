@@ -500,6 +500,7 @@ ZsvCard *read_card(Image &image, ZsvCardReadInfo *info, int *error) {
     }
     ZsvCard *card = new ZsvCard();
     uint32_t skipped = 0;
+    uint64_t room = image.raw.size();
     for (uint32_t i = 2; i < self.length; i++) {
         Entry e = parse_entry(root.data() + static_cast<size_t>(i) * kEntrySize);
         if (!(e.mode & ZSV_CARD_MODE_EXISTS))
@@ -540,9 +541,13 @@ ZsvCard *read_card(Image &image, ZsvCardReadInfo *info, int *error) {
             file.size = f.length;
             std::vector<uint8_t> bytes;
             bool file_bad = false;
-            if (!image.read_chain(f.cluster, f.length, bytes, &file_bad)) {
+            /* The files of an image cannot be larger than it together: more is made to fill the memory. */
+            if (f.length > room || !image.read_chain(f.cluster, f.length, bytes, &file_bad)) {
                 file_bad = true;
-                bytes.assign(f.length, 0);
+                bytes.clear();
+                file.size = 0;
+            } else {
+                room -= f.length;
             }
             file.damaged = file_bad;
             folder.files.push_back(file);

@@ -47,6 +47,11 @@ final class CrashWatch {
         return new File(context.getFilesDir(), "game-runs");
     }
 
+    /** What the marker becomes when the launcher has seen it, for the next game session (Android 10 only). */
+    private static File seenMarker(Context context) {
+        return new File(context.getFilesDir(), "game-crashed");
+    }
+
     static void write(File file, String text) {
         try (FileOutputStream out = new FileOutputStream(file)) {
             out.write(text.getBytes(StandardCharsets.UTF_8));
@@ -79,6 +84,48 @@ final class CrashWatch {
     }
 
     /**
+     * How the last game session ended, for the native code (ztrial.h): "crash,SECONDS" when it ended by a fault while it
+     * was in front, "other,SECONDS" when the player or the system ended it, empty when nobody can say. Asked by the
+     * next session, once, before it is one itself.
+     */
+    static String lastGameEnd(Context context) {
+        if (Build.VERSION.SDK_INT < 30) {
+            // A marker says that it ended in front, by a crash or because the system needed the memory.
+            final boolean seen = seenMarker(context).delete();
+            return seen || marker(context).isFile() ? "" : "other," + System.currentTimeMillis() / 1000;
+        }
+        final ActivityManager manager = (ActivityManager) context.getSystemService(Context.ACTIVITY_SERVICE);
+        for (ApplicationExitInfo end : manager.getHistoricalProcessExitReasons(context.getPackageName(), 0, 8)) {
+            // ":game", or the launcher's process for a session that was started from adb.
+            if (!end.getProcessName().equals(android.app.Application.getProcessName()))
+                continue;
+            if (!isFault(end))
+                return "other," + end.getTimestamp() / 1000;
+            // Out of the front it can be a program that is being closed: its native code may still be at work then.
+            return end.getImportance() <= ActivityManager.RunningAppProcessInfo.IMPORTANCE_FOREGROUND
+                    ? "crash," + end.getTimestamp() / 1000 : "";
+        }
+        return "";
+    }
+
+    /** Whether the program ended by a fault of its own or of a library in it. */
+    private static boolean isFault(ApplicationExitInfo end) {
+        switch (end.getReason()) {
+        case ApplicationExitInfo.REASON_CRASH:
+        case ApplicationExitInfo.REASON_CRASH_NATIVE:
+        case ApplicationExitInfo.REASON_ANR: // it no longer answered, and the player had Android close it
+            return true;
+        case ApplicationExitInfo.REASON_SIGNALED:
+            // SIGILL, SIGTRAP, SIGABRT, SIGBUS, SIGFPE, SIGSEGV: not SIGKILL, with which the system ends programs.
+            return end.getStatus() >= 4 && end.getStatus() <= 11 && end.getStatus() != 9 && end.getStatus() != 10;
+        case ApplicationExitInfo.REASON_EXIT_SELF:
+            return end.getStatus() == STATUS_HANG;
+        default:
+            return false;
+        }
+    }
+
+    /**
      * Looks for an end that was not asked for since the last look, and keeps what is known of it in file().
      * True when there is a new one. gameEnded: no game session runs now.
      */
@@ -87,7 +134,7 @@ final class CrashWatch {
             if (!gameEnded || !marker(context).isFile())
                 return false;
             final long when = marker(context).lastModified();
-            marker(context).delete();
+            marker(context).renameTo(seenMarker(context));
             keep(context, "The game ended without closing.", ":game", System.currentTimeMillis(), when);
             return true;
         }

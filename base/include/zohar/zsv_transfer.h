@@ -67,11 +67,15 @@ typedef struct ZsvTransferReport {
 int zsv_transfer_slot_of(const ZsvTransfer *game, const char *folder_name);
 /* Writes the folder name of a slot into name (at least 33 bytes). */
 void zsv_transfer_folder_name(const ZsvTransfer *game, int slot, char *name);
-/* Imports every save of the game in the source into the slot of its number. A slot that holds a
- * valid save is only replaced when overwrite is set. Z_OK when the source was read, whatever
+/* Imports every save of the game in the source into the slot of its number. A slot that holds anything, a damaged save
+ * too, is only replaced when overwrite is set, and then one that holds the very same save is left as it is. Z_OK when the source was read, whatever
  * each folder's result. */
 int zsv_transfer_import(const ZsvTransfer *game, ZsvStore *store, const char *source, int overwrite,
                         ZsvTransferReport *report);
+/* The same for one of several sources of one import. A slot whose number is marked in taken (ZSV_TRANSFER_MAX_SLOTS
+ * long) is passed over and not in the report, and each one that is imported gets its mark. Null for none. */
+int zsv_transfer_import_part(const ZsvTransfer *game, ZsvStore *store, const char *source, int overwrite,
+                             uint8_t *taken, ZsvTransferReport *report);
 /* Writes a slot as a .psu file (ZSV_TRANSFER_PSU) or into a card image (ZSV_TRANSFER_IMAGE, a new
  * 8 MB card when target does not exist). The slot must hold a block that passes the game's check:
  * Z_ERROR_NOT_FOUND for an empty slot, Z_ERROR_CORRUPT for a damaged one. */

@@ -92,6 +92,8 @@ unsigned int x1_xglClockDayTime2UInt(XglClock *clock_time);
 extern int x1_xglCdReadFile(const char *name, void *buffer, int mode, int flags);
 int x1_xglCdReadFileCallback(const char *name, void *buffer, int mode, CdCompletionCallback *notify);
 void x1_xglClockRead(XglClock *clock);
+/* PORT: the next x1_xglClockRead asks the host's clock, however short ago the last one did. */
+void x1_xglClockForget(void);
 extern int x1_xglCdGetFileSize(const char *name);
 
 /* A null callback selects the global callback. */

@@ -13,6 +13,14 @@
 #include <mutex>
 #include <string>
 
+/* What an export writes. */
+enum SavesKind {
+    SAVES_KIND_FILE = 0, /* one save, as a card's save file */
+    SAVES_KIND_CARD,     /* one save or all of them, into a card image */
+    SAVES_KIND_SLOT,     /* the automatic save, as a slot file */
+    SAVES_KIND_BACKUP    /* every save, the automatic one too, in a .zip */
+};
+
 /* What the saves dialog shows. */
 enum SavesStage {
     SAVES_IDLE = 0,
@@ -35,14 +43,15 @@ struct SavesTarget {
     std::function<bool(const ZGameModule *game, std::string *program)> program;
     /* The game's main pack, which has the icons for export. */
     std::function<std::string(const ZGameModule *game)> main_pack;
+    bool game_runs = false; /* the settings over a game: it writes its automatic save over an imported one */
 };
 
 struct SavesScreen {
     SavesStage stage = SAVES_IDLE;
     const ZGameModule *game = nullptr;
     bool exporting = false;
-    bool all = false;  /* export: every save, into a card image */
-    bool card = false; /* export: a card image is the kind chosen */
+    SavesKind kind = SAVES_KIND_FILE;
+    bool all = false; /* export: every save */
     int slot = 0;
     std::string source; /* what is imported */
     SaveFilesResult result;
@@ -58,7 +67,8 @@ struct SavesScreen {
 /* Frees the picker when no system dialog is open. Safe to call more than once. */
 void saves_pick_destroy(SavesScreen *s);
 
-/* Starts an import or export for SETTINGS_LINK_IMPORT, SETTINGS_LINK_EXPORT or SETTINGS_LINK_EXPORT_ALL.
+/* Starts an import or export for SETTINGS_LINK_IMPORT, SETTINGS_LINK_EXPORT, SETTINGS_LINK_EXPORT_ALL or
+ * SETTINGS_LINK_BACKUP.
  * Returns false for another link. */
 bool saves_pick_open(SavesScreen *s, int link, const ZGameModule *game, int slot, ZpWindow *window);
 
@@ -80,7 +90,7 @@ bool saves_pick_answer(SavesScreen *s, int choice, ZpWindow *window, const Saves
 bool saves_pick_poll(SavesScreen *s, const SavesTarget &target, bool *reload = nullptr);
 
 /* Tests only (--launcher-open saves): injects a chosen path as if the system dialog had returned it. */
-void saves_pick_inject(SavesScreen *s, const ZGameModule *game, bool exporting, bool all, int slot,
+void saves_pick_inject(SavesScreen *s, const ZGameModule *game, bool exporting, SavesKind kind, bool all, int slot,
                        const std::string &path);
 
 #endif

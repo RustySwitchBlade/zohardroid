@@ -39,7 +39,7 @@ A pixel that no surface wrote in the frame therefore reads 0 in every output. Pi
 
 ## The surface record of a vertex
 
-Every vertex that a scene draw sends to the device has, beside its screen-space vertex (`ZrGpuVertex`), a **surface record** (`ZrGpuSurface` in `zr_gpu.h`): what the outputs know of that vertex. Its layout is fixed at 44 bytes, which `tests/test_layout.c` checks, because the draw shader reads it as a vertex stream.
+Every vertex that a scene draw sends to the device has, while something reads it, beside its screen-space vertex (`ZrGpuVertex`) a **surface record** (`ZrGpuSurface` in `zr_gpu.h`): what the outputs know of that vertex. The readers are the extra outputs, the reflections, the PBR materials, the debug views, the lighting per pixel and the dynamic shadows. Its layout is fixed at 44 bytes, which `tests/test_layout.c` checks, because the draw shader reads it as a vertex stream.
 
 | Field | Content |
 | --- | --- |
@@ -70,7 +70,7 @@ flowchart TD
     D --> W[Draw shader: picture and the outputs]
 ```
 
-With the vertex stage on the processor, `zr_scene_draw` computes the records of each run and hands them with the run's vertices to the frame (`zr_frame_scene_indexed`). The frame keeps them in an array beside its vertices and, at execution, sends only the ranges that belong to scene draws (`zr_gpu_vertex_surface`), so 2D draws cost nothing in this stream. With the stage on the card, the vertex pass writes each output vertex's record into a storage buffer of its own, and the card's draws read it beside the vertex buffer (`zr_gpu_draw_indexed_from_surface`). The card computes these values in its own floats in both card stages, `fast` included, because they never reach the picture: the picture stays identical between the stages, and the outputs may differ by rounding.
+With the vertex stage on the processor, `zr_scene_draw` computes the records of each run while something reads them (`zr_frame_wants_surface`) and hands them with the run's vertices to the frame (`zr_frame_scene_indexed`). The frame keeps them in an array beside its vertices and, at execution, sends only the ranges that belong to scene draws (`zr_gpu_vertex_surface`), so 2D draws cost nothing in this stream. With the stage on the card, the vertex pass writes each output vertex's record into a storage buffer of its own, and the card's draws read it beside the vertex buffer (`zr_gpu_draw_indexed_from_surface`). The card computes these values in its own floats in both card stages, `fast` included, because they never reach the picture: the picture stays identical between the stages, and the outputs may differ by rounding.
 
 In the draw shader the record is interpolated across each triangle. The position of the frame before is interpolated with the perspective of the frame before, the world position and the normal with the perspective of the frame now, the colour before light in screen space like the vertex colour, and the id not at all. The fragment stage computes the picture's colour with the same code as a draw without outputs, so the picture cannot differ, and then:
 
@@ -87,9 +87,9 @@ Attaching four more images to a pass costs memory traffic on every pass that has
 
 The rule changes how clears work. The start of a frame and every clear of the picture set the outputs to zero, but the pass that opens with the clear may have no writer. The clear then waits for the next pass that attaches the outputs, which is correct because no pass in between writes them, or is taken by the frame's last pass on the game target when no later pass writes them. A pass that opens where the walk did not expect one, as when an auxiliary target could not be made, ends the frame with a pass of its own that clears the outputs, so the result is the same.
 
-The processor's scene draws carry 44 bytes per vertex more, and the card's vertex pass writes the same into its buffer. The previous-frame store described below keeps, per drawn item, one matrix and the place of its view on the screen, and each list of joint matrices once per frame however many items name it. An item that did not move costs one comparison of those notes and no vertex work, and one whose joints, shape weight and mirror did not change reuses this frame's positions and repeats only the clip product, the divide and the screen. Only an item whose pose changed runs its position steps a second time.
+While something reads them, the processor's scene draws carry 44 bytes per vertex more. The card's vertex pass always writes the same into its buffer. The previous-frame store described below keeps, per drawn item, one matrix and the place of its view on the screen, and each list of joint matrices once per frame however many items name it. An item that did not move costs one comparison of those notes and no vertex work, and one whose joints, shape weight and mirror did not change reuses this frame's positions and repeats only the clip product, the divide and the screen. Only an item whose pose changed runs its position steps a second time.
 
-The ambient occlusion reads only the base colour output and the depth, so turning it on does not change the vertex work on the processor or the card. It costs the card its own passes, plus a little for writing the base colour in the scene passes and switching between passes. Its cost therefore grows with the number of pixels.
+The ambient occlusion reads only the base colour output and the depth. With the vertex stage on the card, turning it on does not change the vertex work. On the processor the surface records are then made, unless another option had them made already. It costs the card its own passes, plus a little for writing the base colour in the scene passes and switching between passes. Its cost therefore grows with the number of pixels.
 
 ## Where each vertex was in the frame before
 

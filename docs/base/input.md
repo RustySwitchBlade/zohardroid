@@ -98,6 +98,8 @@ Each pad has a gamepad rule, set with `zi_port_set_gamepad`:
 
 A gamepad is placed when it connects. Pads whose rule names its model are tried first, then pads with `auto`. A gamepad keeps its pad while it stays connected, and a pad that loses its gamepad takes the next free one by its rule. Changing a rule assigns every connected gamepad again, in the order they connected. `zi_gamepad_list` gives the connected gamepads with their model, pad and family, which the remapping screen shows. The family (`ZiDeviceInfo.family`: `ZI_FAMILY_GENERIC`, `ZI_FAMILY_XBOX`, `ZI_FAMILY_SHAPES` for the cross and circle layout, `ZI_FAMILY_NINTENDO`) says what the face and shoulder buttons are called, since they sit in the same places on all of them. `zi_model_family` gives the family of a model id by its USB vendor, for a profile whose gamepad is not connected, and the platform layer reports it for a connected one (`zp_gamepad_family`).
 
+On Android the pad drawn on the screen is a gamepad too. It and a real one share pad 0 when that has `auto`: the one whose button was pressed or whose stick was moved last has it, whatever else connects or goes. When that gamepad goes, the pad drawn on the screen has it. A stick or a trigger counts once it has been seen near its rest. A phone can report a part of its own as a gamepad, which would otherwise keep the buttons on the screen out of the game.
+
 A pad is connected when the keyboard or at least one gamepad drives it. With the defaults, pad 0 is connected from the start because the keyboard drives it, and pad 1 becomes connected when a second gamepad arrives.
 
 ### Vibration

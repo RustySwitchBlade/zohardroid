@@ -408,6 +408,28 @@ int main() {
         event(ZP_EVENT_GAMEPAD_AXIS, 31, AXIS_LEFT_TRIGGER, 0);
         ZTEST_CHECK((latch(0).buttons & ZI_L2) != 0);
         event(ZP_EVENT_GAMEPAD_REMOVED, 31);
+        /* The pull that brings its gamepad to pad 1, from the pad on the screen, switches it on too, however slow. */
+        zi_init();
+        ZiBinding light = bind_mode(bind(kL2, ZI_SOURCE_PAD_AXIS_PLUS, AXIS_LEFT_TRIGGER, 30), ZI_MODE_TOGGLE);
+        zi_profile_set(ZI_PROFILE_GAMEPAD, &light, 1, nullptr);
+        ZpEvent screen = {};
+        screen.type = ZP_EVENT_GAMEPAD_ADDED;
+        screen.a = 30;
+        screen.c = 1;
+        std::snprintf(screen.text, sizeof(screen.text), "pad-gtouch");
+        zi_handle_event(&screen);
+        pad_added(31, "pad-test-mode");
+        event(ZP_EVENT_GAMEPAD_BUTTON, 30, 0, 1);
+        event(ZP_EVENT_GAMEPAD_BUTTON, 30, 0, 0);
+        ZTEST_CHECK_EQ(zi_gamepad_port(31), 1);
+        event(ZP_EVENT_GAMEPAD_AXIS, 31, AXIS_LEFT_TRIGGER, 1000);
+        event(ZP_EVENT_GAMEPAD_AXIS, 31, AXIS_LEFT_TRIGGER, 12000);
+        latch(0);
+        event(ZP_EVENT_GAMEPAD_AXIS, 31, AXIS_LEFT_TRIGGER, 32767);
+        ZTEST_CHECK_EQ(zi_gamepad_port(31), 0);
+        ZTEST_CHECK((latch(0).buttons & ZI_L2) != 0);
+        event(ZP_EVENT_GAMEPAD_REMOVED, 31);
+        event(ZP_EVENT_GAMEPAD_REMOVED, 30);
         /* The text form carries the mode. */
         char text[128];
         zi_bindings_format(b, 2, text, sizeof(text));

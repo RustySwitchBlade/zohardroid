@@ -21,6 +21,7 @@ add_library(zohar_base STATIC
     infra/str/zstr.cpp
     infra/platform/zp.cpp
     infra/platform/zp_pace.cpp
+    infra/platform/ztrial.cpp
     services/disc/zd.cpp
     services/disc/zd_compressed.cpp
     services/disc/zd_packed.cpp
@@ -43,7 +44,9 @@ add_library(zohar_base STATIC
     services/video/zv_sound.cpp
     services/video/zv_export.cpp
     render/gpu/zr_gpu.cpp
+    render/gpu/zr_vk_driver.cpp
     render/gpu/zr_gpu_styled.cpp
+    render/gpu/zr_wgsl_drop.cpp
     render/gpu/zr_wgsl_handles.cpp
     render/services/zr_contact.cpp
     render/services/zr_effects.cpp
@@ -108,6 +111,14 @@ target_link_libraries(zohar_base PRIVATE zohar_warnings zohar_stb zohar_toml zoh
 if(ANDROID)
     target_sources(zohar_base PRIVATE render/gpu/zr_vk_cache.cpp infra/platform/zp_perf_hint.cpp)
     target_link_options(zohar_base INTERFACE -Wl,--wrap=dlsym)
+    # The library's memory comes in small blocks (zr_vk_memory.h), in the version that has no hint for that. -u keeps
+    # the function in the link, which then fails with a build of the library that has the call under another name.
+    if(NOT _wgpu_memory_hints AND ANDROID_ABI STREQUAL "arm64-v8a")
+        target_sources(zohar_base PRIVATE render/gpu/zr_vk_memory.cpp)
+        target_link_options(zohar_base INTERFACE
+            -Wl,--wrap=_ZN13gpu_allocator6vulkan9Allocator3new17h8b49601ee9f0c3b0E
+            -Wl,-u,__wrap__ZN13gpu_allocator6vulkan9Allocator3new17h8b49601ee9f0c3b0E)
+    endif()
 endif()
 
 # Movie decoding uses the separately built shared libraries when they are present.

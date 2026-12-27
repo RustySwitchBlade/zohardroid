@@ -24,6 +24,8 @@
 #include "program_controls.h"
 #include "mods_rows.h"
 #include "perf_stats.h"
+#include "driver_pick.h"
+#include "gpu_driver.h"
 #include "saves_pick.h"
 #include "settings_rows.h"
 #include "settings_autosave.h"
@@ -232,9 +234,12 @@ struct Launcher {
     uint64_t session_ns = 0;     /* when it was started */
     bool hide_for_game = false;  /* the window is to be hidden once the game's is there */
     bool hidden_for_game = false;
+    bool put_away = false; /* no graphics device because the program is not in front (surface_changed) */
+    bool no_graphics = false; /* and none could be made when it came back: said when the loop has ended */
     bool quit = false;
     int log = 0;
     SavesScreen saves;
+    DriverPick driver;
     int typing = ZP_TYPING_NONE; /* the text that the system gives as it is typed, for the field of a dialog */
     std::string notice, notice_title; /* what went wrong on the settings screen, in its dialog until it is closed */
     bool unsaved_told = false; /* that the settings cannot be written, once until they can */
@@ -695,6 +700,7 @@ SavesTarget saves_target(const Launcher *l) {
     SavesTarget target;
     target.program = [l](const ZGameModule *game, std::string *program) { return saves_program(l, game, program); };
     target.main_pack = [l](const ZGameModule *game) { return game_pack_path(l, game); };
+    target.game_runs = l->session != nullptr;
     return target;
 }
 
@@ -2248,7 +2254,8 @@ void update_check_now(Launcher *l);
 void follow_link(Launcher *l, int link, const SettingsRow &row) {
     if (path_pick_open(l->path_pick, link, l->settings.registry, l->window))
         return;
-    if (saves_pick_open(&l->saves, link, game_by_id(row.game), row.slot, l->window))
+    if (saves_pick_open(&l->saves, link, game_by_id(row.game), row.slot, l->window) ||
+        driver_pick_open(&l->driver, link))
         return;
     switch (link) {
     case SETTINGS_LINK_LICENSES: open_licenses(l, row.folder); return;
@@ -2312,7 +2319,7 @@ void update_check_now(Launcher *l) {
 /* Whether another of the launcher's dialogs or screens is in front: the question of a check at the
  * start waits for it. */
 bool update_waits(Launcher *l) {
-    return l->pied_piper_prompt || saves_pick_active(&l->saves) || !l->notice.empty() ||
+    return l->pied_piper_prompt || saves_pick_active(&l->saves) || l->driver.stage != DRIVER_IDLE || !l->notice.empty() ||
            l->mods.stage != MODS_STAGE_IDLE || l->mods.failed || home_settings_shown(l->home) ||
            home_account_asks(l->home) || home_mods(l->home) || l->setup.open;
 }
@@ -2446,6 +2453,9 @@ void home_frame(Launcher *l) {
     } else if (saves_pick_active(&l->saves)) {
         if (saves_pick_answer(&l->saves, choice, l->window, saves_target(l)))
             home_reload_settings(l->home);
+    } else if (l->driver.stage != DRIVER_IDLE) {
+        if (driver_pick_answer(&l->driver, choice, l->window))
+            home_reload_settings(l->home);
     } else if (!l->notice.empty())
         l->notice = choice == HOME_DIALOG_NONE ? l->notice : "";
     else if (l->mods.stage != MODS_STAGE_IDLE || l->mods.failed)
@@ -2461,7 +2471,7 @@ void home_frame(Launcher *l) {
     update_poll(l);
     bool saves_reload = false;
     saves_pick_poll(&l->saves, saves_target(l), &saves_reload);
-    if (saves_reload)
+    if (driver_pick_poll(&l->driver) || saves_reload)
         home_reload_settings(l->home);
     path_pick_take(l->path_pick);
     SettingsRow row;
@@ -2503,7 +2513,7 @@ void home_frame(Launcher *l) {
         question.text = std::string(ui_text("launcher.pied_piper.modal_text")) + "\n" + kPiedPiperUrl;
         question.buttons = {{1, ui_text("launcher.pied_piper.accept")}, {2, ui_text("launcher.pied_piper.cancel")}};
         home_set_dialog(l->home, &question);
-    } else if (saves_pick_dialog(&l->saves, &question)) {
+    } else if (saves_pick_dialog(&l->saves, &question) || driver_pick_dialog(&l->driver, &question)) {
         home_set_dialog(l->home, &question);
     } else if (!l->notice.empty()) {
         question.title = l->notice_title;
@@ -2563,6 +2573,8 @@ void draw_frame(Launcher *l) {
     ZrFrame *frame = zr_frame_begin(l->render);
     zr_clear(frame, 1, 1, 0x00181410u);
     zr_frame_submit(frame); /* waits for the display, so the loop does not spin */
+    if (l->drawn_ns == 0) /* the time of the line says how long a start takes */
+        zlog_write(l->log, ZLOG_INFO, "the first picture is drawn");
     l->drawn_ns = zp_time_ns();
 }
 
@@ -2583,14 +2595,42 @@ void redraw_held(void *user) {
     zr_context_finish(l->render);
 }
 
+bool start_graphics(Launcher *l);
+void stop_graphics(Launcher *l, const char *why);
+
 /* zp_set_surface_callback: Android takes the window's surface away while the launcher is not in front (also
  * while a game it started plays, whose activity lies over it) and holds this thread until it is back. The
  * launcher lets go of the surface and takes the window's new one afterwards. Without a device (hidden for a
- * game) there is nothing to do: the device that session_ended makes takes the window's surface of then. */
+ * game) there is nothing to do: the device that session_ended makes takes the window's surface of then.
+ * Where memory is short the whole device goes meanwhile: the system closes first what holds much and is not in
+ * front. */
 void surface_changed(void *user, bool present) {
     Launcher *l = static_cast<Launcher *>(user);
+    if (present && l->put_away) {
+        l->put_away = false;
+        /* A game that has just ended may still hold the memory for a moment. The system's thread waits for this
+         * function, so it is not tried for long, and no message can be shown here. */
+        for (int i = 0; !l->render && !start_graphics(l); i++) {
+            if (i == 4) {
+                zlog_write(l->log, ZLOG_ERROR, "%s", ui_gpu_failure_text(true).c_str());
+                l->no_graphics = l->quit = true;
+                return;
+            }
+            zp_sleep_until_ns(zp_time_ns() + 500000000ull);
+        }
+        if (l->home)
+            home_set_gpu(l->home, zr_context_gpu(l->render));
+        l->width = l->height = 0;
+        return;
+    }
     if (!l->render)
         return;
+    if (!present && zp_low_memory()) {
+        l->put_away = true;
+        stop_graphics(l, "it is not in front");
+        zlog_flush();
+        return;
+    }
     if (!present) {
         zr_context_set_window(l->render, nullptr, 0, 0);
         return;
@@ -2652,17 +2692,18 @@ bool start_graphics(Launcher *l) {
     return l->render != nullptr;
 }
 
-/* While the game plays, the launcher holds no graphics device: its memory on the graphics card, and the
+/* While the game plays, or on a phone with little memory while the launcher is not in front, it holds no graphics
+ * device: its memory on the graphics card, and the
  * driver's beside it in the launcher's own, are the game's. The screens keep their state and make their
  * textures and letters again with the next device. */
-void stop_graphics(Launcher *l) {
+void stop_graphics(Launcher *l, const char *why) {
     if (!l->render)
         return;
     if (l->home)
         home_set_gpu(l->home, nullptr);
     zr_context_destroy(l->render);
     l->render = nullptr;
-    zlog_write(l->log, ZLOG_INFO, "the launcher let go of its graphics device while the game plays");
+    zlog_write(l->log, ZLOG_INFO, "the launcher let go of its graphics device while %s", why);
 }
 
 /* Hides the window for the game that was started, when its window has taken the focus. Until then the launcher
@@ -2685,6 +2726,10 @@ void hide_for_game(Launcher *l, bool focus_lost) {
         std::lock_guard<std::mutex> lock(l->saves.pick->mutex);
         picker_open = l->saves.pick->open;
     }
+    if (!picker_open) {
+        std::lock_guard<std::mutex> lock(l->driver.file->mutex);
+        picker_open = l->driver.file->open;
+    }
     if (picker_open)
         return;
     l->hide_for_game = false;
@@ -2692,7 +2737,7 @@ void hide_for_game(Launcher *l, bool focus_lost) {
         return;
     l->hidden_for_game = true;
     zp_window_hide(l->window);
-    stop_graphics(l);
+    stop_graphics(l, "the game plays");
 }
 
 /* The game has ended, in whatever way: the launcher is back in front if it was hidden or asked for. */
@@ -2738,8 +2783,9 @@ int category_index(const std::string &id) {
     return 0;
 }
 
-/* --launcher-open saves: the page of the saves. Tests only: import=PATH, export=SLOT:PATH and export=all:PATH act on
- * the saves of saves=ID, the first game without it, as if the system's dialog had chosen that file. */
+/* --launcher-open saves: the page of the saves. Tests only: import=PATH, export=SLOT:PATH, export=autosave:PATH,
+ * export=all:PATH and export=backup:PATH act on the saves of saves=ID, the first game without it, as if the system's
+ * dialog had chosen that file. */
 void open_saves(Launcher *l) {
     SettingsPage page;
     page.kind = SETTINGS_PAGE_SAVES;
@@ -2754,12 +2800,15 @@ void open_saves(Launcher *l) {
         return;
     bool all = false;
     int slot = 0;
+    SavesKind kind = SAVES_KIND_FILE;
     if (exporting) {
-        all = path.substr(0, colon) == "all";
-        slot = std::atoi(path.substr(0, colon).c_str());
+        const std::string what = path.substr(0, colon);
+        all = what == "all" || what == "backup";
+        kind = what == "backup" ? SAVES_KIND_BACKUP : what == "autosave" ? SAVES_KIND_SLOT : SAVES_KIND_FILE;
+        slot = kind == SAVES_KIND_SLOT ? ZSV_SLOT_AUTOSAVE : std::atoi(what.c_str());
         path = path.substr(colon + 1);
     }
-    saves_pick_inject(&l->saves, game, exporting, all, slot, path);
+    saves_pick_inject(&l->saves, game, exporting, kind, all, slot, path);
 }
 
 /* The screen that --launcher-open names: settings=CATEGORY, mods=ID, or a page of the settings (saves, controls,
@@ -2938,6 +2987,13 @@ int app_run_launcher(const AppArgs &args) {
         }
         rows.components.assign(std::begin(kComponents), std::end(kComponents));
         rows.saves = [&l]() { return saves_list(&l); };
+        ZrGpuInfo gpu = {};
+        zr_gpu_get_info(zr_context_gpu(l.render), &gpu);
+        if (gpu_driver_possible(gpu.adapter))
+            rows.driver = []() {
+                GpuDriver driver;
+                return gpu_driver_chosen(gpu_driver_folder(), &driver) ? driver.name : std::string();
+            };
         home_set_settings(l.home, rows);
         home_check_account(l.home);
         home_set_mods(l.home, mods_source(&l));
@@ -2979,9 +3035,11 @@ int app_run_launcher(const AppArgs &args) {
             l.session = nullptr;
             /* The settings changed over the game. */
             settings_autosave_flush(l.settings.autosave);
-            if (zcfg_refresh(l.settings.registry, l.settings.path.c_str()) == Z_OK && l.home && !home_capturing(l.home))
-                home_reload_settings(l.home);
+            const bool settings_read = zcfg_refresh(l.settings.registry, l.settings.path.c_str()) == Z_OK;
             session_ended(&l, session_exit);
+            /* After the device is back: the page is laid out again, with the pictures it shows. */
+            if (settings_read && l.home && l.render && !home_capturing(l.home))
+                home_reload_settings(l.home);
             settle = std::max(settle, kSettleFrames);
         }
         const bool home_moves = l.home && home_moving(l.home);
@@ -3013,7 +3071,7 @@ int app_run_launcher(const AppArgs &args) {
                     switch_fullscreen(&l, true);
                 used = true;
             }
-            if (l.home && !l.capturing && !used && !l.hidden_for_game)
+            if (l.home && l.render && !l.capturing && !used && !l.hidden_for_game)
                 home_event(l.home, &event);
         }
         hide_for_game(&l, focus_lost);
@@ -3089,6 +3147,8 @@ int app_run_launcher(const AppArgs &args) {
     }
     zp_set_window_redraw_callback(nullptr, nullptr, nullptr);
     zp_set_surface_callback(nullptr, nullptr);
+    if (l.no_graphics)
+        zp_message_box(kProgramName, ui_gpu_failure_text(false).c_str(), true);
     if (args.launcher_frames > 0 && l.render && zr_gpu_error_count(zr_context_gpu(l.render)) != 0)
         status = Z_EXIT_ERROR;
     l.conversion.cancel.store(true);

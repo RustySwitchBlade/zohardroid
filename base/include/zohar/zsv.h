@@ -43,6 +43,19 @@ int zsv_slot_read(ZsvStore *s, int slot, void *block, uint32_t size);
 int zsv_slot_write(ZsvStore *s, int slot, const void *block, uint32_t size);
 int zsv_slot_delete(ZsvStore *s, int slot);
 
+/* Whole slot files: a save as it is, with its time and its sections, for a copy outside the folder and back.
+ * zsv_slot_file writes the path of the file that a read of the slot reads (the slot file, or its backup when that
+ * one is damaged) into path. The errors are those of zsv_slot_read, and Z_ERROR_RANGE for a path that is longer
+ * than size.
+ * zsv_file_read reads the payload of any slot file as this store would read it, into block, and sets *size:
+ * Z_ERROR_NOT_FOUND, Z_ERROR_CORRUPT also for a file of another game or of another kind, Z_ERROR_UNSUPPORTED for
+ * another data set, Z_ERROR_RANGE when capacity is smaller than the payload.
+ * zsv_slot_take_file makes a copy of such a file the slot's file, with the promises of a write: the slot file there
+ * becomes the backup, and a failure leaves both as they were. The caller has looked at the payload before. */
+int zsv_slot_file(ZsvStore *s, int slot, char *path, size_t size);
+int zsv_file_read(const ZsvStore *s, const char *file, void *block, uint32_t capacity, uint32_t *size);
+int zsv_slot_take_file(ZsvStore *s, int slot, const char *file);
+
 /* Sections. A section is data of the program's own kept in the slot file after the save block, never
  * inside it, so the block stays the game's bytes and goes to and from the console's formats alone. Its
  * tag is four characters, the first in the lowest byte (ZSV_TAG). The block's own hash alone decides

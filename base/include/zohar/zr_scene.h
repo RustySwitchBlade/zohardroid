@@ -812,7 +812,8 @@ enum {
 /* Chooses where the stage runs from the next frame on, and returns the stage in use. The card
  * is tried once per context, at the first request for it: the passes are built and a small
  * known input goes through the integer passes and is compared with the processor's stage. When
- * the device has no compute or the test fails, every request gives ZR_VERTEX_STAGE_PRECISE for
+ * the device has no compute, the test fails or the chip is left out of it
+ * (zr_gpu_vertex_stage_known_bad), every request gives ZR_VERTEX_STAGE_PRECISE for
  * the context's life, with one log line. compare_native: the comparison computes and compares
  * the native variant too. For the thread that builds frames, with no frame submitted from
  * another thread meanwhile: the first request waits for the submitted frames and uses the

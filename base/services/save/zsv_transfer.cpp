@@ -25,6 +25,11 @@ void zsv_transfer_folder_name(const ZsvTransfer *game, int slot, char *name) {
 
 int zsv_transfer_import(const ZsvTransfer *game, ZsvStore *store, const char *source, int overwrite,
                         ZsvTransferReport *report) {
+    return zsv_transfer_import_part(game, store, source, overwrite, nullptr, report);
+}
+
+int zsv_transfer_import_part(const ZsvTransfer *game, ZsvStore *store, const char *source, int overwrite,
+                             uint8_t *taken, ZsvTransferReport *report) {
     std::memset(report, 0, sizeof(*report));
     if (!game || !store || !source)
         return Z_ERROR_INVALID_ARGUMENT;
@@ -45,6 +50,8 @@ int zsv_transfer_import(const ZsvTransfer *game, ZsvStore *store, const char *so
             report->folders_other++;
             continue;
         }
+        if (taken && taken[slot])
+            continue;
         ZsvTransferEntry &entry = report->entries[report->entry_count++];
         std::snprintf(entry.folder, sizeof(entry.folder), "%s", folder->name);
         entry.slot = slot;
@@ -62,13 +69,21 @@ int zsv_transfer_import(const ZsvTransfer *game, ZsvStore *store, const char *so
         if (entry.result != Z_OK)
             continue;
         ZsvSlotInfo slot_info = {};
-        if (!overwrite && zsv_slot_info(store, slot, &slot_info) == Z_OK && slot_info.state == ZSV_SLOT_VALID) {
+        zsv_slot_info(store, slot, &slot_info);
+        std::vector<uint8_t> mine(slot_info.state == ZSV_SLOT_VALID ? slot_info.size : 0);
+        const bool same = slot_info.state == ZSV_SLOT_VALID && slot_info.size == data->size &&
+                          zsv_slot_read(store, slot, mine.data(), slot_info.size) == Z_OK &&
+                          std::memcmp(mine.data(), data->data, data->size) == 0;
+        if (!overwrite && slot_info.state != ZSV_SLOT_ABSENT) {
             entry.result = Z_ERROR_BUSY;
             continue;
         }
-        entry.result = zsv_slot_write(store, slot, data->data, data->size) == Z_OK ? Z_OK : Z_ERROR_IO;
-        if (entry.result == Z_OK)
+        entry.result = same || zsv_slot_write(store, slot, data->data, data->size) == Z_OK ? Z_OK : Z_ERROR_IO;
+        if (entry.result == Z_OK) {
             report->imported++;
+            if (taken)
+                taken[slot] = 1;
+        }
     }
     zsv_card_free(card);
     return Z_OK;

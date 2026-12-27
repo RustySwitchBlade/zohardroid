@@ -15,13 +15,95 @@ static void event(int type, int a = 0, int b = 0, int c = 0) {
     zi_handle_event(&e);
 }
 
-static void pad_added(int device, const char *model, int player_index = -1) {
+static void pad_added(int device, const char *model, int player_index = -1, bool on_screen = false) {
     ZpEvent e = {};
     e.type = ZP_EVENT_GAMEPAD_ADDED;
     e.a = device;
     e.b = player_index >= 0 ? player_index + 1 : 0;
+    e.c = on_screen ? 1 : 0;
     std::snprintf(e.text, sizeof(e.text), "%s", model);
     zi_handle_event(&e);
+}
+
+/* The pad drawn on a phone's screen and a gamepad share pad 1: the one used last has it. */
+static void check_on_screen_pad() {
+    enum { PAD_SOUTH = 0, PAD_START = 6 };
+    ZiPadState s;
+
+    zi_init();
+    pad_added(1, "pad-0627-0001", 0); /* a part of the phone that says it is a gamepad, first in the list */
+    pad_added(2, "pad-gtouch", 1, true);
+    ZTEST_CHECK_EQ(zi_gamepad_port(1), 0);
+    event(ZP_EVENT_GAMEPAD_BUTTON, 2, PAD_SOUTH, 1);
+    zi_frame_advance();
+    zi_pad_poll(0, &s);
+    ZTEST_CHECK_EQ(s.buttons, ZI_CROSS); /* its first press counts already */
+    ZTEST_CHECK_EQ(zi_gamepad_port(2), 0);
+    ZTEST_CHECK_EQ(zi_gamepad_port(1), 1);
+    event(ZP_EVENT_GAMEPAD_BUTTON, 2, PAD_SOUTH, 0);
+    /* A stick that rests beside its centre does not count as use, a moved one does. */
+    event(ZP_EVENT_GAMEPAD_AXIS, 1, 0, 3000);
+    ZTEST_CHECK_EQ(zi_gamepad_port(2), 0);
+    event(ZP_EVENT_GAMEPAD_AXIS, 1, 0, 32767);
+    ZTEST_CHECK_EQ(zi_gamepad_port(1), 0);
+    event(ZP_EVENT_GAMEPAD_AXIS, 2, 1, -32768);
+    ZTEST_CHECK_EQ(zi_gamepad_port(2), 0);
+    /* Two gamepads never take pad 1 from each other, and neither does the screen from a chosen one. */
+    zi_init();
+    pad_added(1, "pad-0627-0001", 0);
+    pad_added(3, "pad-054c-0ce6");
+    event(ZP_EVENT_GAMEPAD_BUTTON, 3, PAD_START, 1);
+    ZTEST_CHECK_EQ(zi_gamepad_port(1), 0);
+    pad_added(2, "pad-gtouch", -1, true); /* no pad was free */
+    ZTEST_CHECK_EQ(zi_gamepad_port(2), -1);
+    event(ZP_EVENT_GAMEPAD_BUTTON, 2, PAD_SOUTH, 1);
+    ZTEST_CHECK_EQ(zi_gamepad_port(2), 0);
+    ZTEST_CHECK_EQ(zi_gamepad_port(3), 1);
+    ZTEST_CHECK_EQ(zi_gamepad_port(1), -1);
+    zi_init();
+    ZTEST_CHECK_EQ(zi_port_set_gamepad(0, "pad-054c-0ce6"), Z_OK);
+    pad_added(3, "pad-054c-0ce6");
+    pad_added(2, "pad-gtouch", -1, true);
+    event(ZP_EVENT_GAMEPAD_BUTTON, 2, PAD_SOUTH, 1);
+    ZTEST_CHECK_EQ(zi_gamepad_port(3), 0);
+    /* A gamepad that had pad 1 is switched off: the sticks on the screen reach the game at once. */
+    zi_init();
+    pad_added(2, "pad-gtouch", 0, true);
+    pad_added(3, "pad-054c-0ce6", 1);
+    event(ZP_EVENT_GAMEPAD_BUTTON, 3, PAD_SOUTH, 1);
+    event(ZP_EVENT_GAMEPAD_REMOVED, 3);
+    event(ZP_EVENT_GAMEPAD_AXIS, 2, 0, 32767);
+    ZTEST_CHECK_EQ(zi_gamepad_port(2), 0);
+    zi_init();
+    pad_added(1, "pad-0627-0001", 0);
+    pad_added(3, "pad-054c-0ce6", 1);
+    pad_added(2, "pad-gtouch", 2, true);
+    event(ZP_EVENT_GAMEPAD_BUTTON, 2, PAD_SOUTH, 1);
+    event(ZP_EVENT_GAMEPAD_REMOVED, 3);
+    ZTEST_CHECK_EQ(zi_gamepad_port(2), 0);
+    pad_added(3, "pad-054c-0ce6", 1);
+    event(ZP_EVENT_GAMEPAD_BUTTON, 3, PAD_SOUTH, 1);
+    ZTEST_CHECK_EQ(zi_gamepad_port(3), 0);
+    event(ZP_EVENT_GAMEPAD_AXIS, 1, 1, -32767);
+    ZTEST_CHECK_EQ(zi_gamepad_port(3), 0);
+    /* The gamepad in use keeps pad 1, with its stick held, when another one goes or connects. */
+    zi_init();
+    pad_added(1, "pad-0627-0001", 0);
+    pad_added(2, "pad-gtouch", 1, true);
+    pad_added(3, "pad-054c-0ce6", 2);
+    pad_added(4, "pad-045e-0001", 3);
+    event(ZP_EVENT_GAMEPAD_BUTTON, 3, PAD_SOUTH, 1);
+    event(ZP_EVENT_GAMEPAD_BUTTON, 3, PAD_SOUTH, 0);
+    event(ZP_EVENT_GAMEPAD_AXIS, 3, 0, 32767);
+    event(ZP_EVENT_GAMEPAD_REMOVED, 4);
+    ZTEST_CHECK_EQ(zi_gamepad_port(3), 0);
+    event(ZP_EVENT_GAMEPAD_REMOVED, 1);
+    pad_added(5, "pad-045e-0001", 0);
+    ZTEST_CHECK_EQ(zi_gamepad_port(3), 0);
+    zi_frame_advance();
+    zi_pad_poll(0, &s);
+    ZTEST_CHECK_EQ(s.sticks[2], 255);
+    zi_init();
 }
 
 /* Platform player-index ordering (e.g. Steam Input virtual pad slots on a docked Steam Deck),
@@ -409,6 +491,7 @@ int main(int argc, char **argv) {
     std::remove(path.c_str());
     check_button_symbols(path);
     check_player_index_ordering();
+    check_on_screen_pad();
     zi_shutdown();
     ZTEST_END();
 }

@@ -605,12 +605,23 @@ void add_saves(SettingsRows *s, std::vector<SettingsRow> *rows) {
         }
         rows->push_back(named_row(SETTINGS_ROW_LINK, "launcher.saves.import", SETTINGS_LINK_IMPORT));
         rows->back().game = game.id;
+#if defined(__ANDROID__)
+        rows->back().about = ui_text("launcher.saves.import_help_file");
+#else
         rows->back().about = ui_text("launcher.saves.import_help");
+#endif
+        rows->push_back(named_row(SETTINGS_ROW_LINK, "launcher.saves.back_up", SETTINGS_LINK_BACKUP));
+        rows->back().game = game.id;
+        rows->back().about = ui_text("launcher.saves.back_up_help");
+        rows->back().off = std::none_of(game.slots.begin(), game.slots.end(),
+                                        [](const SaveFilesSlot &slot) { return slot.can_export; });
         rows->push_back(named_row(SETTINGS_ROW_LINK, "launcher.saves.export_all", SETTINGS_LINK_EXPORT_ALL));
         rows->back().game = game.id;
         rows->back().about = ui_text("launcher.saves.export_all_help");
-        rows->back().off = std::none_of(game.slots.begin(), game.slots.end(),
-                                        [](const SaveFilesSlot &slot) { return slot.can_export; });
+        rows->back().off =
+            std::none_of(game.slots.begin(), game.slots.end(), [](const SaveFilesSlot &slot) {
+                return slot.can_export && slot.slot != ZSV_SLOT_AUTOSAVE;
+            });
         for (const SaveFilesSlot &slot : game.slots) {
             rows->push_back(named_row(SETTINGS_ROW_ITEM, slot.name, SETTINGS_LINK_EXPORT));
             rows->back().text = slot.state;
@@ -1075,6 +1086,13 @@ std::vector<SettingsRow> settings_rows_list(SettingsRows *s, int category) {
         add_others(s, &rows, category);
         break;
     case GRAPHICS:
+        if (s->driver) {
+            const std::string driver = s->driver();
+            rows.push_back(named_row(SETTINGS_ROW_HEAD, "launcher.driver.section"));
+            rows.push_back(named_row(SETTINGS_ROW_ITEM, "launcher.driver.title", SETTINGS_LINK_DRIVER));
+            rows.back().text = driver.empty() ? std::string(ui_text("launcher.driver.own")) : driver;
+            rows.back().about = ui_text("launcher.driver.help");
+        }
         add_layout(s, &rows, kGraphics);
         add_others(s, &rows, category);
         break;
@@ -1224,6 +1242,9 @@ std::string settings_row_description(const SettingsRows *s, const SettingsRow &r
         return text;
     if (is(row.option, "video.vertex_stage") && display_vertex_stage_replaced())
         return text + (text.empty() ? "" : "\n\n") + ui_text("settings.note.vertex_stage_replaced");
+    if (display_lighting_refused() &&
+        (is(row.option, "video.lighting") || is(row.option, "video.materials") || is(row.option, "video.shadows")))
+        return text + (text.empty() ? "" : "\n\n") + ui_text("session.lighting_refused");
     if (zcfg_apply(row.option) == ZCFG_APPLY_NOW)
         return text;
     const bool restart = zcfg_apply(row.option) == ZCFG_APPLY_RESTART;

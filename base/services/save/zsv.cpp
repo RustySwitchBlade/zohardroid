@@ -101,9 +101,7 @@ struct ZsvStore {
     }
 
     /* A numbered slot or the autosave slot. */
-    bool has(int slot) const {
-        return slot == ZSV_SLOT_AUTOSAVE || (slot >= 0 && slot < slots);
-    }
+    bool has(int slot) const { return slot == ZSV_SLOT_AUTOSAVE || (slot >= 0 && slot < slots); }
 
     /* Loads and checks one file. Returns ZSV_SLOT_ state: a whole file of this game with another
      * data set id is ZSV_SLOT_OTHER_DATA_SET, and its payload is not handed out. The validity is the
@@ -114,8 +112,12 @@ struct ZsvStore {
         if (sections)
             sections->clear();
         std::FILE *f = std::fopen(file.string().c_str(), "rb");
-        if (!f)
-            return ZSV_SLOT_ABSENT;
+        if (!f) {
+            /* One that is there and cannot be opened is no empty slot (Android: a file that a computer copied there may
+             * not belong to the program). */
+            std::error_code ec;
+            return std::filesystem::exists(file, ec) ? ZSV_SLOT_CORRUPT : ZSV_SLOT_ABSENT;
+        }
         uint8_t header[kHeaderSize];
         int state = ZSV_SLOT_CORRUPT;
         uint32_t version = 0;
@@ -155,6 +157,37 @@ struct ZsvStore {
         if (state == ZSV_SLOT_CORRUPT && load(path(slot, ".bak"), payload, nullptr, sections) == ZSV_SLOT_VALID)
             return ZSV_SLOT_VALID;
         return state;
+    }
+
+    /* Puts the slot's temporary file, which was read back whole, in the place of its slot file. */
+    int install(int slot) const {
+        const std::filesystem::path final_path = path(slot, ""), temp = path(slot, ".tmp"), backup = path(slot, ".bak");
+        std::error_code ec;
+        /* The current slot file, if it is good, becomes the backup, also when it belongs to another data
+         * set. A damaged one does not replace a good backup. The backup is made as a second name of the
+         * slot file (or a copy where the file system has no such names) that then replaces the old backup,
+         * and the new file replaces the slot file in one rename: at every moment of the write, a crash
+         * included, the slot file is whole, either the old one or the new one. */
+        int current = load(final_path, nullptr, nullptr);
+        if (current == ZSV_SLOT_VALID || current == ZSV_SLOT_OTHER_DATA_SET) {
+            std::filesystem::path backup_temp = path(slot, ".bak.tmp");
+            std::filesystem::remove(backup_temp, ec);
+            ec.clear();
+            std::filesystem::create_hard_link(final_path, backup_temp, ec);
+            if (ec) {
+                ec.clear();
+                std::filesystem::copy_file(final_path, backup_temp, ec);
+            }
+            if (!ec)
+                std::filesystem::rename(backup_temp, backup, ec);
+            if (ec) {
+                std::filesystem::remove(backup_temp, ec);
+                std::remove(temp.string().c_str());
+                return Z_ERROR_IO;
+            }
+        }
+        std::filesystem::rename(temp, final_path, ec);
+        return ec ? Z_ERROR_IO : Z_OK;
     }
 };
 
@@ -267,7 +300,7 @@ int zsv_slot_write_sections(ZsvStore *s, int slot, const void *block, uint32_t s
     std::memcpy(header + 44, hash.digest, 16);
     put_u32(header + 60, static_cast<uint32_t>(total));
 
-    std::filesystem::path final_path = s->path(slot, ""), temp = s->path(slot, ".tmp"), backup = s->path(slot, ".bak");
+    const std::filesystem::path temp = s->path(slot, ".tmp");
     std::FILE *f = std::fopen(temp.string().c_str(), "wb");
     if (!f)
         return Z_ERROR_IO;
@@ -292,32 +325,7 @@ int zsv_slot_write_sections(ZsvStore *s, int slot, const void *block, uint32_t s
         std::remove(temp.string().c_str());
         return Z_ERROR_IO;
     }
-    std::error_code ec;
-    /* The current slot file, if it is good, becomes the backup, also when it belongs to another data
-     * set. A damaged one does not replace a good backup. The backup is made as a second name of the
-     * slot file (or a copy where the file system has no such names) that then replaces the old backup,
-     * and the new file replaces the slot file in one rename: at every moment of the write, a crash
-     * included, the slot file is whole, either the old one or the new one. */
-    int current = s->load(final_path, nullptr, nullptr);
-    if (current == ZSV_SLOT_VALID || current == ZSV_SLOT_OTHER_DATA_SET) {
-        std::filesystem::path backup_temp = s->path(slot, ".bak.tmp");
-        std::filesystem::remove(backup_temp, ec);
-        ec.clear();
-        std::filesystem::create_hard_link(final_path, backup_temp, ec);
-        if (ec) {
-            ec.clear();
-            std::filesystem::copy_file(final_path, backup_temp, ec);
-        }
-        if (!ec)
-            std::filesystem::rename(backup_temp, backup, ec);
-        if (ec) {
-            std::filesystem::remove(backup_temp, ec);
-            std::remove(temp.string().c_str());
-            return Z_ERROR_IO;
-        }
-    }
-    std::filesystem::rename(temp, final_path, ec);
-    return ec ? Z_ERROR_IO : Z_OK;
+    return s->install(slot);
 }
 
 int zsv_slot_delete(ZsvStore *s, int slot) {
@@ -327,6 +335,63 @@ int zsv_slot_delete(ZsvStore *s, int slot) {
     bool existed = std::filesystem::remove(s->path(slot, ""), ec);
     existed = std::filesystem::remove(s->path(slot, ".bak"), ec) || existed;
     return existed ? Z_OK : Z_ERROR_NOT_FOUND;
+}
+
+/* What a read answers for a ZSV_SLOT_ state. */
+static int state_error(int state) {
+    return state == ZSV_SLOT_VALID            ? Z_OK
+           : state == ZSV_SLOT_ABSENT         ? Z_ERROR_NOT_FOUND
+           : state == ZSV_SLOT_OTHER_DATA_SET ? Z_ERROR_UNSUPPORTED
+                                              : Z_ERROR_CORRUPT;
+}
+
+int zsv_slot_file(ZsvStore *s, int slot, char *path, size_t size) {
+    if (!s->has(slot))
+        return Z_ERROR_RANGE;
+    std::filesystem::path file = s->path(slot, "");
+    int state = s->load(file, nullptr, nullptr);
+    if (state == ZSV_SLOT_CORRUPT) {
+        file = s->path(slot, ".bak");
+        state = s->load(file, nullptr, nullptr) == ZSV_SLOT_VALID ? ZSV_SLOT_VALID : ZSV_SLOT_CORRUPT;
+    }
+    if (state != ZSV_SLOT_VALID)
+        return state_error(state);
+    const std::string name = file.string();
+    if (name.size() >= size)
+        return Z_ERROR_RANGE;
+    std::memcpy(path, name.c_str(), name.size() + 1);
+    return Z_OK;
+}
+
+int zsv_file_read(const ZsvStore *s, const char *file, void *block, uint32_t capacity, uint32_t *size) {
+    std::vector<uint8_t> payload;
+    if (size)
+        *size = 0;
+    const int state = s->load(file, &payload, nullptr);
+    if (state != ZSV_SLOT_VALID)
+        return state_error(state);
+    if (size)
+        *size = static_cast<uint32_t>(payload.size());
+    if (payload.size() > capacity)
+        return Z_ERROR_RANGE;
+    if (!payload.empty())
+        std::memcpy(block, payload.data(), payload.size());
+    return Z_OK;
+}
+
+int zsv_slot_take_file(ZsvStore *s, int slot, const char *file) {
+    if (!s->has(slot))
+        return Z_ERROR_RANGE;
+    const std::filesystem::path temp = s->path(slot, ".tmp");
+    std::error_code ec;
+    std::filesystem::copy_file(file, temp, std::filesystem::copy_options::overwrite_existing, ec);
+    /* The copy is what is checked: it is what stays. */
+    const int state = ec ? ZSV_SLOT_ABSENT : s->load(temp, nullptr, nullptr);
+    if (state != ZSV_SLOT_VALID) {
+        std::filesystem::remove(temp, ec);
+        return state == ZSV_SLOT_ABSENT ? Z_ERROR_IO : state_error(state);
+    }
+    return s->install(slot);
 }
 
 int zsv_slot_section(ZsvStore *s, int slot, uint32_t tag, void *data, uint32_t capacity, uint32_t *size) {

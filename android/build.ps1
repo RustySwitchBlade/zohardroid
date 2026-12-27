@@ -65,7 +65,7 @@ if (-not $SkipNative) {
         # The movie decoding library may have been put there since then: only a new configuration finds it.
         Invoke-Checked 'The CMake configure step' { cmake $build @cache }
     }
-    Invoke-Checked 'The native build' { cmake --build $build --target zohar zohar_achievements }
+    Invoke-Checked 'The native build' { cmake --build $build --target zohar zohar_achievements zohar_driver zohar_driver_hook }
 }
 
 # ---- 2. The libraries of the package -------------------------------------------------------------
@@ -80,6 +80,7 @@ Remove-Item (Join-Path $libs '*.so') -Force -ErrorAction SilentlyContinue
 Copy-Item $main $libs -Force
 Copy-Item $sdl.FullName $libs -Force
 Copy-Item (Join-Path $build 'app\libzohar-achievements.so') $libs -Force
+Copy-Item (Join-Path $build 'driver\libzohar-driver.so') $libs -Force
 # The movie decoding library, when the program was built with it. android/build_ffmpeg.sh makes it, on Linux.
 $found = Select-String -Path (Join-Path $build 'CMakeCache.txt') -Pattern '^_ffmpeg_avformat:FILEPATH=(.+)$' |
     Select-Object -First 1
@@ -98,6 +99,11 @@ if (Test-Path $assets) { Remove-Item -Recurse -Force $assets }
 New-Item -ItemType Directory -Force $assets | Out-Null
 Copy-Item (Join-Path $root 'app\lang') (Join-Path $assets 'lang') -Recurse
 Copy-Item (Join-Path $root 'app\ui') (Join-Path $assets 'ui') -Recurse
+# Real files in the program's private folder: see build.sh.
+New-Item -ItemType Directory -Force (Join-Path $assets 'driver') | Out-Null
+foreach ($name in 'hook_impl', 'main_hook') {
+    Copy-Item (Join-Path $build "driver\lib$name.so") (Join-Path $assets 'driver') -Force
+}
 $packs = @()
 if ($ProgramDir) {
     $packs = @(Get-ChildItem $ProgramDir -Filter '*.project.zpk' -ErrorAction SilentlyContinue)

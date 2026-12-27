@@ -76,7 +76,22 @@ add_executable(test_settings test_settings.cpp ${PROJECT_SOURCE_DIR}/app/setting
 target_link_libraries(test_settings PRIVATE zohar_app_headers zohar_base zohar_lang zohar_imgui zohar_stb zohar_warnings)
 target_include_directories(test_settings PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
 add_test(NAME test_settings COMMAND test_settings ${CMAKE_CURRENT_BINARY_DIR} ${PROJECT_SOURCE_DIR})
-add_executable(test_settings_rows test_settings_rows.cpp ${PROJECT_SOURCE_DIR}/app/launcher/settings_rows.cpp ${PROJECT_SOURCE_DIR}/app/launcher/save_files.cpp
+# The rewriting of discards for PowerVR's driver.
+zohar_test(test_zr_wgsl_drop test_zr_wgsl_drop.cpp)
+target_include_directories(test_zr_wgsl_drop PRIVATE ${PROJECT_SOURCE_DIR}/base/render/gpu)
+# The notes of steps that can crash the program, and the graphics settings after crashes while starting.
+add_executable(test_gpu_driver test_gpu_driver.cpp ${PROJECT_SOURCE_DIR}/app/settings/gpu_driver.cpp
+               ${PROJECT_SOURCE_DIR}/app/settings/driver_package.cpp ${PROJECT_SOURCE_DIR}/app/settings/small_zip.cpp)
+target_link_libraries(test_gpu_driver PRIVATE zohar_app_headers zohar_base zohar_xxhash miniz zohar_warnings)
+target_include_directories(test_gpu_driver PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+add_test(NAME test_gpu_driver COMMAND test_gpu_driver ${CMAKE_CURRENT_BINARY_DIR})
+add_executable(test_ztrial test_ztrial.cpp ${PROJECT_SOURCE_DIR}/app/settings/start_guard.cpp
+               ${PROJECT_SOURCE_DIR}/app/settings/settings_autosave.cpp ${PROJECT_SOURCE_DIR}/app/settings/ui_strings.cpp
+               ${PROJECT_SOURCE_DIR}/app/settings/display.cpp)
+target_link_libraries(test_ztrial PRIVATE zohar_app_headers zohar_base zohar_lang zohar_imgui zohar_warnings)
+target_include_directories(test_ztrial PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+add_test(NAME test_ztrial COMMAND test_ztrial ${CMAKE_CURRENT_BINARY_DIR})
+add_executable(test_settings_rows test_settings_rows.cpp ${PROJECT_SOURCE_DIR}/app/launcher/settings_rows.cpp ${PROJECT_SOURCE_DIR}/app/launcher/save_files.cpp ${PROJECT_SOURCE_DIR}/app/settings/small_zip.cpp ${PROJECT_SOURCE_DIR}/app/settings/scratch_file.cpp
                ${PROJECT_SOURCE_DIR}/app/settings/settings_autosave.cpp ${PROJECT_SOURCE_DIR}/app/settings/texture_dump.cpp
                ${PROJECT_SOURCE_DIR}/app/settings/audio_options.cpp
                ${PROJECT_SOURCE_DIR}/app/settings/ui_strings.cpp
@@ -87,7 +102,7 @@ add_executable(test_settings_rows test_settings_rows.cpp ${PROJECT_SOURCE_DIR}/a
                ${PROJECT_SOURCE_DIR}/app/settings/autosave.cpp ${PROJECT_SOURCE_DIR}/app/settings/data_folder.cpp ${PROJECT_SOURCE_DIR}/app/settings/field_options.cpp
                ${PROJECT_SOURCE_DIR}/app/achievements/achievement_lists.cpp ${PROJECT_SOURCE_DIR}/app/achievements/achievements_module.cpp
                ${PROJECT_SOURCE_DIR}/app/settings/achievement_options.cpp)
-target_link_libraries(test_settings_rows PRIVATE zohar_app_headers zohar_app_convert zohar_base zohar_lang zohar_imgui zohar_stb zohar_warnings)
+target_link_libraries(test_settings_rows PRIVATE zohar_app_headers zohar_app_convert zohar_base zohar_lang zohar_imgui zohar_stb miniz zohar_warnings)
 target_include_directories(test_settings_rows PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
 target_include_directories(test_settings_rows SYSTEM PRIVATE "${ZOHAR_RCHEEVOS_INCLUDE}")
 target_compile_definitions(test_settings_rows PRIVATE ZOHAR_VERSION="test")
@@ -114,8 +129,8 @@ target_link_libraries(test_mods_rows PRIVATE zohar_app_headers zohar_base zohar_
 target_include_directories(test_mods_rows PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
 target_compile_definitions(test_mods_rows PRIVATE ZOHAR_VERSION="test")
 add_test(NAME test_mods_rows COMMAND test_mods_rows ${CMAKE_CURRENT_BINARY_DIR})
-add_executable(test_save_files test_save_files.cpp ${PROJECT_SOURCE_DIR}/app/launcher/save_files.cpp ${PROJECT_SOURCE_DIR}/app/settings/ui_strings.cpp)
-target_link_libraries(test_save_files PRIVATE zohar_app_headers zohar_base zohar_lang zohar_imgui zohar_warnings)
+add_executable(test_save_files test_save_files.cpp ${PROJECT_SOURCE_DIR}/app/launcher/save_files.cpp ${PROJECT_SOURCE_DIR}/app/settings/small_zip.cpp ${PROJECT_SOURCE_DIR}/app/settings/scratch_file.cpp ${PROJECT_SOURCE_DIR}/app/settings/ui_strings.cpp)
+target_link_libraries(test_save_files PRIVATE zohar_app_headers zohar_base zohar_lang zohar_imgui miniz zohar_warnings)
 target_include_directories(test_save_files PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
 add_test(NAME test_save_files COMMAND test_save_files ${CMAKE_CURRENT_BINARY_DIR})
 add_executable(test_update test_update.cpp)
@@ -266,6 +281,14 @@ target_include_directories(test_zr_contact PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}
                                                    ${PROJECT_SOURCE_DIR}/base/render/services)
 add_test(NAME test_zr_contact COMMAND test_zr_contact)
 set_tests_properties(test_zr_contact PROPERTIES LABELS gpu)
+# The menus while the graphics device is away, as in the launcher on a phone with little memory.
+add_executable(test_zui_device test_zui_device.cpp)
+target_link_libraries(test_zui_device PRIVATE zohar_base zohar_rmlui zohar_warnings)
+target_include_directories(test_zui_device PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+add_test(NAME test_zui_device COMMAND test_zui_device
+    ${PROJECT_SOURCE_DIR}/android/app/src/main/res/mipmap-mdpi/ic_launcher_foreground.png
+    ${PROJECT_SOURCE_DIR}/app/ui/fonts/Questrial-Regular.ttf)
+set_tests_properties(test_zui_device PROPERTIES SKIP_RETURN_CODE 77 LABELS gpu)
 # The light the scenery throws on lit surfaces (zr_bounce.h): the sizes of its levels, its history, and on a
 # graphics device its gather pass.
 add_executable(test_zr_bounce test_zr_bounce.cpp)
@@ -1535,6 +1558,21 @@ target_link_libraries(test_zr_outputs PRIVATE zohar_base zohar_warnings)
 target_include_directories(test_zr_outputs PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} ${PROJECT_SOURCE_DIR}/base)
 add_test(NAME test_zr_outputs COMMAND test_zr_outputs ${CMAKE_CURRENT_BINARY_DIR} default)
 set_tests_properties(test_zr_outputs PROPERTIES SKIP_RETURN_CODE 77 LABELS gpu)
+
+# The same in the ways of drawing that phones take (zr_phone_way), with the discards at the end of the fragment stage
+# as PowerVR's Rogue chips need them (zr_wgsl_drop.h): a change that breaks either shows on a computer too.
+function(zohar_phone_test name)
+    add_test(NAME ${name}_phone COMMAND ${name} ${ARGN} WORKING_DIRECTORY ${CMAKE_SOURCE_DIR})
+    set_tests_properties(${name}_phone PROPERTIES SKIP_RETURN_CODE 77 LABELS gpu
+        ENVIRONMENT "ZOHAR_PHONE_WAYS=1;ZOHAR_DROP_AT_END=1")
+endfunction()
+zohar_phone_test(test_zr ${CMAKE_CURRENT_BINARY_DIR} default)
+zohar_phone_test(test_zr_scene ${CMAKE_CURRENT_BINARY_DIR} default)
+zohar_phone_test(test_zr_effects ${CMAKE_CURRENT_BINARY_DIR} default)
+zohar_phone_test(test_zr_outputs ${CMAKE_CURRENT_BINARY_DIR} default)
+zohar_phone_test(test_zr_picture)
+zohar_phone_test(test_zr_contact)
+zohar_phone_test(test_zr_reflect)
 
 # The frame services: captures, capture redraw, hold, the auxiliary target and read-back.
 add_executable(test_zr_services test_zr_services.cpp)

@@ -104,6 +104,16 @@ int main() {
     ZTEST_CHECK(!asked.asked);
     ZTEST_CHECK_EQ(autosave_timer_step(&asked, 0, 0, ready, &game), AUTOSAVE_IDLE);
 
+    /* ---- Leaving the program (Android) ---- */
+    AutosaveTimer leaving;
+    leaving.played_ns = 29 * kSecond;
+    ZTEST_CHECK(!autosave_leave_due(leaving, kMinute, 10 * kMinute)); /* saved a moment ago */
+    leaving.played_ns = 30 * kSecond;
+    ZTEST_CHECK(autosave_leave_due(leaving, kMinute, 10 * kMinute));
+    ZTEST_CHECK(!autosave_leave_due(leaving, 0, 10 * kMinute));           /* a battle, an event */
+    ZTEST_CHECK(!autosave_leave_due(leaving, kSecond - 1, 10 * kMinute)); /* it has only just ended */
+    ZTEST_CHECK(!autosave_leave_due(leaving, kMinute, 0));                /* the automatic save is off */
+
     zcfg_registry_destroy(r);
     ZTEST_END();
 }

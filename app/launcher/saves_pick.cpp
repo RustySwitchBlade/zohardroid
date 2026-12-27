@@ -7,6 +7,13 @@
 
 namespace {
 
+/* A phone's chooser gives single files. */
+#if defined(__ANDROID__)
+const bool kFolders = false;
+#else
+const bool kFolders = true;
+#endif
+
 enum SavesButton {
     SAVES_BUTTON_FILE = 1,
     SAVES_BUTTON_FOLDER,
@@ -43,22 +50,38 @@ bool saves_free(const SavesScreen &s) {
     return s.stage == SAVES_IDLE && !s.pick->open;
 }
 
+const char *saves_title(const SavesScreen *s) {
+    return s->kind == SAVES_KIND_BACKUP ? "launcher.saves.back_up"
+           : s->all                     ? "launcher.saves.export_all"
+                                        : "launcher.saves.export_dialog";
+}
+
 /* Opens the system's dialog for the file of an export. The kind is known by then: some systems do not say which
  * one was chosen in their dialog. */
 void saves_choose_target(SavesScreen *s, ZpWindow *window) {
     if (!saves_pick_begin(*s->pick))
         return;
+    const struct {
+        const char *extension, *name, *extensions;
+    } kinds[] = {{".psu", "launcher.saves.filter_psu", "psu"},
+                 {".ps2", "launcher.saves.filter_card", "ps2;mcd;mc2;bin"},
+                 {".zsav", "launcher.saves.filter_slot", "zsav"},
+                 {".zip", "launcher.saves.filter_backup", "zip"}};
+    const auto &kind = kinds[s->kind];
     std::string file = s->game->label;
-    if (!s->all) {
+    if (s->kind == SAVES_KIND_SLOT) {
+        file = "autosave " + file; /* the import tells its slot by this word */
+    } else if (s->kind == SAVES_KIND_BACKUP) {
+        file += " saves";
+    } else if (!s->all) {
         char folder[33];
         zsv_transfer_folder_name(s->game->save_transfer, s->slot, folder);
         file = folder;
     }
-    file += s->card ? ".ps2" : ".psu";
-    const char *const name = ui_text(s->card ? "launcher.saves.filter_card" : "launcher.saves.filter_psu");
-    const char *const extensions = s->card ? "ps2;mcd;mc2;bin" : "psu";
-    zp_save_file_dialog(window, ui_text(s->all ? "launcher.saves.export_all" : "launcher.saves.export_dialog"),
-                        file.c_str(), &name, &extensions, 1, saves_target_chosen, s->pick);
+    file += kind.extension;
+    const char *const name = ui_text(kind.name);
+    zp_save_file_dialog(window, ui_text(saves_title(s)), file.c_str(), &name, &kind.extensions, 1, saves_target_chosen,
+                        s->pick);
 }
 
 /* Imports the chosen source. Saves whose slots are in use are asked about after the others are in. */
@@ -67,7 +90,7 @@ bool saves_import(SavesScreen *s, const SavesTarget &target, bool replace) {
     s->stage = SAVES_IDLE;
     if (!s->game || !s->game->save_transfer || !target.program || !target.program(s->game, &program))
         return false;
-    s->result = save_files_import(s->game->save_transfer, program, s->source, replace);
+    s->result = save_files_import(s->game->save_transfer, program, s->source, replace, target.game_runs);
     s->stage = s->result.in_use ? SAVES_ASK_REPLACE : SAVES_RESULT;
     return true;
 }
@@ -92,7 +115,8 @@ void saves_pick_destroy(SavesScreen *s) {
 }
 
 bool saves_pick_open(SavesScreen *s, int link, const ZGameModule *game, int slot, ZpWindow *window) {
-    if (link != SETTINGS_LINK_IMPORT && link != SETTINGS_LINK_EXPORT && link != SETTINGS_LINK_EXPORT_ALL)
+    if (link != SETTINGS_LINK_IMPORT && link != SETTINGS_LINK_EXPORT && link != SETTINGS_LINK_EXPORT_ALL &&
+        link != SETTINGS_LINK_BACKUP)
         return false;
     if (!s || !s->pick || !game || !game->save_transfer || !saves_free(*s))
         return true;
@@ -107,11 +131,17 @@ bool saves_pick_open(SavesScreen *s, int link, const ZGameModule *game, int slot
         s->exporting = true;
         s->all = false;
         s->slot = slot;
-        s->stage = SAVES_ASK_KIND;
+        s->kind = slot == ZSV_SLOT_AUTOSAVE ? SAVES_KIND_SLOT : SAVES_KIND_FILE;
+        if (s->kind == SAVES_KIND_SLOT)
+            saves_choose_target(s, window); /* there is one kind only */
+        else
+            s->stage = SAVES_ASK_KIND;
         break;
     case SETTINGS_LINK_EXPORT_ALL:
+    case SETTINGS_LINK_BACKUP:
         s->game = game;
-        s->exporting = s->all = s->card = true;
+        s->exporting = s->all = true;
+        s->kind = link == SETTINGS_LINK_BACKUP ? SAVES_KIND_BACKUP : SAVES_KIND_CARD;
         saves_choose_target(s, window);
         break;
     default: break;
@@ -131,15 +161,14 @@ void saves_pick_clear(SavesScreen *s) {
 bool saves_pick_dialog(const SavesScreen *s, HomeDialog *d) {
     if (!s || s->stage == SAVES_IDLE)
         return false;
-    d->title = !s->exporting ? ui_format("launcher.saves.import_title", {s->game->label})
-               : s->all      ? ui_text("launcher.saves.export_all")
-                             : ui_text("launcher.saves.export_dialog");
+    d->title = !s->exporting ? ui_format("launcher.saves.import_title", {s->game->label}) : ui_text(saves_title(s));
     switch (s->stage) {
     case SAVES_ASK_SOURCE:
-        d->text = ui_text("launcher.saves.import_help");
-        d->buttons = {{SAVES_BUTTON_FILE, ui_text("launcher.setup.choose_file")},
-                      {SAVES_BUTTON_FOLDER, ui_text("launcher.setup.choose_folder")},
-                      {SAVES_BUTTON_CLOSE, ui_text("launcher.setup.close")}};
+        d->text = ui_text(kFolders ? "launcher.saves.import_help" : "launcher.saves.import_help_file");
+        d->buttons = {{SAVES_BUTTON_FILE, ui_text("launcher.setup.choose_file")}};
+        if (kFolders)
+            d->buttons.push_back({SAVES_BUTTON_FOLDER, ui_text("launcher.setup.choose_folder")});
+        d->buttons.push_back({SAVES_BUTTON_CLOSE, ui_text("launcher.setup.close")});
         break;
     case SAVES_ASK_KIND:
         d->text = ui_text("launcher.saves.export_help");
@@ -179,7 +208,7 @@ bool saves_pick_answer(SavesScreen *s, int choice, ZpWindow *window, const Saves
     case SAVES_BUTTON_PSU:
     case SAVES_BUTTON_CARD:
         s->stage = SAVES_IDLE;
-        s->card = choice == SAVES_BUTTON_CARD;
+        s->kind = choice == SAVES_BUTTON_CARD ? SAVES_KIND_CARD : SAVES_KIND_FILE;
         saves_choose_target(s, window);
         return false;
     case SAVES_BUTTON_REPLACE: return saves_import(s, target, true);
@@ -208,8 +237,10 @@ bool saves_pick_poll(SavesScreen *s, const SavesTarget &target, bool *reload) {
         return true;
     if (s->exporting) {
         const std::string pack = target.main_pack ? target.main_pack(s->game) : std::string();
-        s->result = s->all ? save_files_export_all(s->game->save_transfer, program, path, pack)
-                           : save_files_export(s->game->save_transfer, program, s->slot, path, s->card, pack);
+        const ZsvTransfer *const transfer = s->game->save_transfer;
+        s->result = s->kind == SAVES_KIND_BACKUP ? save_files_back_up(transfer, program, path)
+                    : s->all                     ? save_files_export_all(transfer, program, path, pack)
+                             : save_files_export(transfer, program, s->slot, path, s->kind == SAVES_KIND_CARD, pack);
         s->stage = SAVES_RESULT;
     } else {
         s->source = path;
@@ -219,14 +250,14 @@ bool saves_pick_poll(SavesScreen *s, const SavesTarget &target, bool *reload) {
     return true;
 }
 
-void saves_pick_inject(SavesScreen *s, const ZGameModule *game, bool exporting, bool all, int slot,
+void saves_pick_inject(SavesScreen *s, const ZGameModule *game, bool exporting, SavesKind kind, bool all, int slot,
                        const std::string &path) {
     if (!s || !s->pick || !game)
         return;
     s->game = game;
     s->exporting = exporting;
     s->all = all;
-    s->card = false;
+    s->kind = kind;
     s->slot = slot;
     if (!saves_pick_begin(*s->pick))
         return;

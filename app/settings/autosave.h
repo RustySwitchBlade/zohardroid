@@ -52,6 +52,10 @@ const uint64_t kAutosaveSettleNs = 1000000000ull;
  * ready for kAutosaveSettleNs of play. */
 AutosaveStep autosave_timer_step(AutosaveTimer *t, uint64_t played_ns, uint64_t interval_ns, bool (*ready)(void *),
                                  void *user);
+/* Whether a save on leaving the program is worth it and safe: at least kAutosaveLeaveNs of play since the last one, and
+ * the game has allowed one for kAutosaveSettleNs of play (allowed_ns) up to now. */
+bool autosave_leave_due(const AutosaveTimer &t, uint64_t allowed_ns, uint64_t interval_ns);
+const uint64_t kAutosaveLeaveNs = 30ull * 1000000000ull;
 /* After a save: a good one starts the count again; a failed one is tried again after a minute of play. */
 void autosave_timer_done(AutosaveTimer *t, bool ok, uint64_t interval_ns);
 const uint64_t kAutosaveRetryNs = 60ull * 1000000000ull;
@@ -59,12 +63,17 @@ const uint64_t kAutosaveRetryNs = 60ull * 1000000000ull;
 /* The automatic save of a session. */
 struct AutosaveRuntime;
 /* notify (may be null) shows a short line to the player over the picture when a save was written and the
- * notice option allows: the session's own notice, the one of the profile switches and the gamepads. */
+ * notice option allows, and whenever one failed: the session's own notice, the one of the profile switches and the
+ * gamepads. */
 AutosaveRuntime *autosave_start(const ZGameModule *game, const AutosaveOptions &options, bool deterministic,
                                 void (*notify)(void *user, const char *text), void *notify_user, int log);
 /* At the main turn, after the debug actions: counts the logic frames that ran since the last turn
  * and saves when one is due and the game allows it. */
 void autosave_turn(AutosaveRuntime *a);
+/* The player leaves the program (Android: another application, the home screen, the screen switched off), and the
+ * system may end it in the background without a word: saves at once when autosave_leave_due says so, unless the
+ * autosave on the disk may be further on (ZGameModule.autosave_behind). At the main turn. */
+void autosave_leave(AutosaveRuntime *a);
 /* Asks for a save now (the debug action saves.autosave): it is made at the first moment the game
  * allows, the interval and the switch aside. False for a game without the automatic save. */
 bool autosave_ask(AutosaveRuntime *a);

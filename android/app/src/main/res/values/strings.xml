@@ -36,5 +36,6 @@
     <string name="crash_title">Zohardroid closed unexpectedly</string>
     <string name="crash_text">Would you like to report it? You will see everything before anything is sent.</string>
     <string name="crash_report">Report it</string>
+    <string name="file_lost">Not saved: Android closed the app. Please try again.</string>
     <string name="crash_not_now">Not now</string>
 </resources>

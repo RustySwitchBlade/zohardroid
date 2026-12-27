@@ -126,6 +126,8 @@ class Recorder : public Rml::RenderInterface {
         g_gpu = gpu;
     }
 
+    bool has_gpu() const { return gpu_ != nullptr; }
+
     const ZrGpuStyledList *list() {
         list_ = {};
         list_.vertices = vertices_.data();
@@ -641,6 +643,9 @@ void zui_next_texture_bc7(const void *blocks, int width, int height) {
 void zui_set_gpu(Zui *ui, ZrGpuDevice *gpu) {
     if (!ui)
         return;
-    zui_trim(ui);
+    /* Letting the letters go lays the screens out again, and that loads the pictures they show. Without a device
+     * there is nothing to let go: that happened when the last one went. */
+    if (ui->recorder->has_gpu())
+        zui_trim(ui);
     ui->recorder->set_gpu(gpu);
 }

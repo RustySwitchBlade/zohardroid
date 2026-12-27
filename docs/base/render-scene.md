@@ -226,7 +226,7 @@ The `fast` stage gets results identical to the processor's because the processor
 
 ### The self-test and the cases kept on the processor
 
-The first request for a card stage builds the passes and runs a self-test: a small known input that covers every family and program, with joints, the shape blend and the second strips, goes through the integer passes and through the processor's stage, and the vertices, flags, kept triangles and per-item triangle counts must be the same. A device whose passes cannot be built, or whose results differ, keeps `precise` for the life of the context with one line in the log, and the settings page says so. `zr_scene_vertex_stage_card` tells the outcome. When `very_fast` is asked for and its passes in the card's own floats cannot be built, `fast` is used.
+The first request for a card stage builds the passes and runs a self-test, except on a chip that is known to fail it or keeps no compiled shaders (`zr_gpu_vertex_stage_known_bad`; `ZOHAR_VERTEX_STAGE_TRY=1` tries it all the same), which gets `precise`. The test is a small known input that covers every family and program, with joints, the shape blend and the second strips, goes through the integer passes and through the processor's stage, and the vertices, flags, kept triangles and per-item triangle counts must be the same. A device whose passes cannot be built, or whose results differ, keeps `precise` for the life of the context with one line in the log, and the settings page says so. `zr_scene_vertex_stage_card` tells the outcome. When `very_fast` is asked for and its passes in the card's own floats cannot be built, `fast` is used.
 
 Three cases stay on the processor in every stage, and the record of each item says which (`ZR_ITEM_STAGE_*`):
 

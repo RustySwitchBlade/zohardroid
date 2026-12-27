@@ -69,7 +69,8 @@ enum {
     ZP_EVENT_MOUSE_MOVE,      /* x, y in drawable pixels, dx, dy the motion since the last one */
     ZP_EVENT_MOUSE_BUTTON,    /* a = button (1 left, 2 middle, 3 right), b = down flag */
     ZP_EVENT_MOUSE_WHEEL,     /* x, y = amounts */
-    ZP_EVENT_GAMEPAD_ADDED,   /* a = device id, b = player index + 1 (0 when unknown), text = model (zp_gamepad_model) */
+    ZP_EVENT_GAMEPAD_ADDED,   /* a = device id, b = player index + 1 (0 when unknown), c = 1 for the pad drawn on the
+                               * screen (Android), text = model (zp_gamepad_model) */
     ZP_EVENT_GAMEPAD_REMOVED, /* a = device id */
     ZP_EVENT_GAMEPAD_BUTTON,  /* a = device id, b = button, c = down flag */
     ZP_EVENT_GAMEPAD_AXIS     /* a = device id, b = axis, c = value -32768..32767 */
@@ -215,6 +216,10 @@ void zp_set_window_hold_callback(ZpWindowHoldFn fn, void *user);
 typedef void (*ZpWindowRedrawFn)(void *user);
 void zp_set_window_redraw_callback(ZpWindow *w, ZpWindowRedrawFn fn, void *user);
 
+/* A phone or tablet for which the system counts less than 3000 MB, so also one sold with 3 GB, where the system closes programs for want of it, those in front too:
+ * the program then keeps less at hand. False on a computer. ZOHAR_LOW_MEMORY=0 or 1 overrides it. */
+bool zp_low_memory(void);
+
 /* For a system that takes the surface of the window away while the program is not in front and gives it
  * another when it returns (Android). The callback is called on the thread of the window, from inside
  * zp_poll_event, zp_wait_event or zp_quit_waiting: with present false before the surface goes, when
@@ -288,11 +293,25 @@ void zp_touch_controls_menu(bool open);
 bool zp_touch_controls_edit(void);
 /* A document that the player chose in the system's file chooser (Android), which gives an address and no path:
  * "content://...", with "#" and the document's name after it, since the address does not always tell the name.
- * The address stays usable at the next start. zp_open_document opens one for reading, null when it is gone;
- * zp_document_name gives the part after the "#". Paths are no documents, on any system. */
+ * The address of a disc image stays usable at the next start, that of another file until the program ends.
+ * zp_open_document opens one for reading, null when it is gone; zp_document_name gives the part after the "#".
+ * Paths are no documents, on any system. */
 bool zp_is_document(const char *path);
 FILE *zp_open_document(const char *address);
+/* Whole copies between a document and a file of the program, for what must not be taken for done when it is not: an
+ * open file cannot tell that a cloud service behind it has failed. zp_copy_from_document gives Z_OK, Z_ERROR_IO when
+ * the document cannot be read and Z_ERROR_RANGE when the file cannot be written. zp_copy_to_document empties the
+ * document first, so that a failure leaves it without its old content. */
+int zp_copy_from_document(const char *address, const char *path);
+bool zp_copy_to_document(const char *path, const char *address);
+/* The size as the document's owner gives it, -1 when it does not. */
+int zp_document_size(const char *address);
+/* Deletes a document that zp_save_file_dialog made and that was not filled. */
+void zp_remove_document(const char *address);
 const char *zp_document_name(const char *address);
+/* The program's private folder, with a slash at its end, which no other program and no computer reaches (Android). What
+ * is run has to lie there. False where the system has no such place. */
+bool zp_private_path(char *out, size_t size);
 /* Asks for a disc image: zp_open_file_dialog_filtered, and on Android a chooser of all files, since the system
  * does not know the kinds of disc images. chosen gets a path, or there a document's address. */
 void zp_open_disc_dialog(ZpWindow *w, const char *title, const char *filter_name, const char *extensions,
@@ -313,7 +332,8 @@ bool zp_device_state(char *out, size_t size);
 bool zp_report_problem(void);
 
 /* Opens the system's file chooser for one existing file. The callback runs later, on the
- * main thread during event handling, with the chosen path or null when the user cancelled. */
+ * main thread during event handling, with the chosen path or null when the user cancelled. On Android it gets a
+ * document's address (zp_is_document) and runs on the activity's thread, as that of zp_save_file_dialog does. */
 void zp_open_file_dialog(ZpWindow *w, const char *title, void (*chosen)(void *user, const char *path), void *user);
 
 /* The same for one existing file of a kind: only the files whose names end in one of the extensions

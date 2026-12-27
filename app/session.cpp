@@ -24,6 +24,8 @@
 #include "save_files.h"
 #include "settings_autosave.h"
 #include "speed_control.h"
+#include "gpu_driver.h"
+#include "start_guard.h"
 #include "ui_strings.h"
 #include "update_options.h"
 
@@ -40,6 +42,7 @@
 #include "zohar/zp.h"
 #include "zohar/zstr.h"
 #include "zohar/zr.h"
+#include "zohar/zr_driver.h"
 #include "zohar/zr_gpu.h"
 #include "zohar/zr_scene.h"
 #include "zohar/zr_views.h"
@@ -119,6 +122,8 @@ struct Session {
     char bug_note_text[4096] = {};
     DebugWiring *debug = nullptr;
     DisplayRuntime *display = nullptr;
+    StartGuard *start_guard = nullptr; /* Android only */
+    GpuDriverRun *driver = nullptr;     /* the player's graphics driver (Android) */
     int log = 0;
     bool step = false;
     bool replay = false;   /* a recording plays: like --step, no real-time judgement */
@@ -139,6 +144,10 @@ struct Session {
     ZcfgOption *pause_unfocused = nullptr;
     ZcfgOption *background_gamepad_option = nullptr; /* input.background_gamepad */
     bool unfocused = false;            /* the window lost the focus and has not had it back */
+    bool left = false;                 /* the same, and the save on leaving was looked at (Android) */
+    bool play_held = false;            /* hold_play_time */
+    uint64_t held_since_ns = 0, held_ns = 0; /* the present hold, and how long those before it were */
+    bool surface_held = false;         /* the play time is held since the surface went, not by a pause before it */
     bool background_gamepad = false;   /* gamepad events allowed while the window has lost the focus */
     bool background_execution = false; /* OS background CPU/timer throttling opted out while running unfocused */
     uint64_t shot_frame = 0; /* the logic frame at which a camera shot asked for in a pause is saved, 0 for none */
@@ -225,8 +234,8 @@ void refresh_notices(Session *s) {
 }
 
 /* A notice that is shown already keeps its place and starts its time again. */
-void show_notice(Session *s, const std::string &text) {
-    const uint64_t until = zp_time_ns() + kNoticeNs;
+void show_notice(Session *s, const std::string &text, uint64_t shown_ns = kNoticeNs) {
+    const uint64_t until = zp_time_ns() + shown_ns;
     auto same = std::find_if(s->notices.begin(), s->notices.end(),
                              [&text](const std::pair<std::string, uint64_t> &n) { return n.first == text; });
     if (same != s->notices.end())
@@ -785,6 +794,21 @@ void update_background_gamepad(Session *s) {
     zp_gamepad_set_background_events(allow);
 }
 
+/* The play time the game counts and saves stands still while the player is elsewhere. */
+void hold_play_time(Session *s, bool held) {
+    if (s->play_held == held)
+        return;
+    s->play_held = held;
+    /* Time outside is no sign of a good start either (start_guard_turn). */
+    const uint64_t now = zp_time_ns();
+    if (held)
+        s->held_since_ns = now;
+    else
+        s->held_ns += now - s->held_since_ns;
+    if (s->game && s->game->play_held)
+        s->game->play_held(held);
+}
+
 /* While the window has lost the focus and video.pause_unfocused is on, the game stops here, on
  * the thread that runs it: no logic frame, no new picture, and the sound outputs paused. Events
  * are still taken, a few times a second, so that the focus coming back, a quit or a change of
@@ -793,6 +817,7 @@ void update_background_gamepad(Session *s) {
 bool pause_while_unfocused(Session *s) {
     if (!s->pause_unfocused || !s->unfocused || !zcfg_get_bool(s->pause_unfocused))
         return true;
+    hold_play_time(s, true);
     update_background_gamepad(s);
     update_cursor(s);
     zlog_write(s->log, ZLOG_INFO, "the window lost the focus: the game pauses until it has it back");
@@ -808,6 +833,7 @@ bool pause_while_unfocused(Session *s) {
         settings_autosave_flush(s->autosave);
     }
     s->pause_loop = false;
+    hold_play_time(s, false);
     if (!zrt_clock_paused())
         za_dev_pause_outputs(false);
     detectors_pause(false, nullptr);
@@ -853,6 +879,14 @@ void surface_changed(void *user, bool present) {
         if (!s->pause_loop)
             za_dev_pause_outputs(true);
         detectors_pause(true, "paused while the program is not in front");
+#if defined(__ANDROID__)
+        /* The library holds this thread from here on, and the loss of the focus may still wait behind this notice.
+         * Not in a pause: the game was looked at when that began, and the clock went on since. */
+        if (s->game_autosave && !s->play_held)
+            autosave_leave(s->game_autosave);
+#endif
+        s->surface_held = !s->play_held;
+        hold_play_time(s, true);
         zr_context_set_window(s->render, nullptr, 0, 0);
         return;
     }
@@ -865,6 +899,9 @@ void surface_changed(void *user, bool present) {
     if (!s->pause_loop)
         za_dev_pause_outputs(false);
     detectors_pause(false, nullptr);
+    if (s->surface_held)
+        hold_play_time(s, false);
+    s->surface_held = false;
     zrt_clock_restart();
     play_log_resume(s->play_log);
     zlog_write(s->log, ZLOG_INFO, "the program is in front again: the game goes on");
@@ -1167,7 +1204,12 @@ void quick_heal_notice_detail(void *user, const ZGameQuickHealPreview *preview) 
 
 /* The automatic save's notice goes through the session's own, with the profile switches and the gamepads. */
 void autosave_notify(void *user, const char *text) {
-    show_notice(static_cast<Session *>(user), text);
+    /* Taken at the next turn: the note of a save on leaving is shown once the player is back. */
+    Session *s = static_cast<Session *>(user);
+    if (!s->overlay)
+        return;
+    std::lock_guard<std::mutex> lock(s->pending_notices_mutex);
+    s->pending_notices.push_back(text);
 }
 
 /* ZGameRunArgs.autosave_on. */
@@ -1202,8 +1244,15 @@ bool service(void *user) {
         zr_context_set_window_shown(s->render, zp_window_shown(s->window));
         zr_context_set_window_focused(s->render, !s->unfocused && zp_window_focused(s->window));
     }
+#if defined(__ANDROID__)
+    /* Once per leaving. The system can end the program in the background at any time, and does. */
+    if (s->unfocused && !s->left && s->game_autosave)
+        autosave_leave(s->game_autosave);
+    s->left = s->unfocused;
+#endif
     if (keep_running)
         keep_running = pause_while_unfocused(s);
+    s->left = s->left && s->unfocused;
     if (keep_running)
         keep_running = hold_while_paused(s);
     camera_shot_turn(s);
@@ -1238,6 +1287,8 @@ bool service(void *user) {
             display_steady_turn(s->display, figures.seconds, figures.pictures, figures.graphics_ms);
     }
 #endif
+    start_guard_turn(s->start_guard, zp_time_ns() - s->held_ns);
+    gpu_driver_turn(s->driver, zp_time_ns() - s->held_ns);
     play_log_turn(s->play_log);
     cheats_turn(s->log);
     {
@@ -1631,6 +1682,18 @@ int app_run_session(const AppArgs &args) {
     ZcfgOption *texture_dump_setting = texture_dump_register_option(settings);
     if (!settings_path.empty())
         zcfg_load(settings, settings_path.c_str());
+    std::string driver_gone; /* the name of a graphics driver that did not work */
+    if (!args.hidden && !args.step && args.replay.empty())
+        s.driver = gpu_driver_begin(gpu_driver_folder(), ztrial_last_end(), s.log, &driver_gone);
+#if defined(__ANDROID__)
+    /* Phones have drivers of every age. Not for a test, whose settings the player did not choose. */
+    if (!args.hidden && !args.step && args.replay.empty() && args.settings.empty() &&
+        zp_path(ZP_PATH_CACHE, folder, sizeof(folder)) == Z_OK)
+        /* With another driver the crashes are counted apart: they say nothing about the settings with the phone's. */
+        s.start_guard = start_guard_begin(
+            settings, settings_path, s.driver ? gpu_driver_start_notes(s.driver) : std::string(folder) + "start.steps",
+            ztrial_last_end(), s.log);
+#endif
     /* Settings from the command line hold for this run and do not reach the file.
      * In --step mode (deterministic runs / --audio-out), hold 100% volumes and unmuted state
      * unless explicitly overridden on the command line so user settings.toml never alters output. */
@@ -1754,6 +1817,14 @@ int app_run_session(const AppArgs &args) {
     /* Frames are drawn and shown by the render thread (the hand-over rule is in zr.h). */
     render_desc.threaded = true;
     s.render = zr_context_create(&render_desc);
+    if (s.driver && (!s.render || !zr_driver_loaded())) {
+        /* It finds no graphics chip that it knows, or the system would not load it and has used its own. */
+        driver_gone = gpu_driver_failed(s.driver);
+        s.driver = nullptr;
+        if (!s.render)
+            s.render = zr_context_create(&render_desc);
+    }
+    gpu_driver_made(s.driver);
     if (!s.render && render_desc.backend != ZR_GPU_BACKEND_DEFAULT) {
         zlog_write(s.log, ZLOG_WARN, "backend '%s' is not available, using the default",
                    kDisplayBackends[render_desc.backend]);
@@ -2113,6 +2184,18 @@ int app_run_session(const AppArgs &args) {
     }
     if (args.float_trap && float_trap_start())
         float_trap_report();
+    if (s.overlay && !args.hidden) {
+        /* Longer than other notices: they come up while the game is still loading. */
+        constexpr uint64_t kShownNs = 10000000000ull;
+        if (!driver_gone.empty())
+            show_notice(&s, ui_format("session.driver_gone", {driver_gone}), kShownNs);
+        if (start_guard_changed(s.start_guard))
+            show_notice(&s, ui_text("session.start_guard"), kShownNs);
+        const bool wanted = zcfg_get_int(display_options.lighting) == ZR_LIGHTING_PIXEL ||
+                            zcfg_get_int(display_options.shadows) == ZR_SHADOWS_DYNAMIC;
+        if (wanted && zr_gpu_lighting_refused(zr_context_gpu(s.render)))
+            show_notice(&s, ui_text("session.lighting_refused"), kShownNs);
+    }
     HeapTrim *heap_trim = heap_trim_start(s.log);
     s.achievement_options = &achievement_options;
     int reason = game->run(&run);
@@ -2171,6 +2254,10 @@ int app_run_session(const AppArgs &args) {
         if (errors != 0 || frames < static_cast<uint64_t>(args.frame_limit))
             status = Z_EXIT_ERROR;
     }
+    start_guard_end(s.start_guard);
+    s.start_guard = nullptr;
+    gpu_driver_end(s.driver);
+    s.driver = nullptr;
     zr_gpu_keep_programs();
     debug_end(s.debug);
     speed_stop();

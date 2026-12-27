@@ -11,6 +11,8 @@ public final class ZoharPadBridge {
     /** An id no device of the system has (theirs are small numbers). */
     private static final int DEVICE = 0x5A4F4852;
     private static boolean sAdded;
+    /** Whether an axis was away from its rest when it was last reported. */
+    private static final boolean[] sMoved = new boolean[6];
 
     private ZoharPadBridge() {
     }
@@ -25,9 +27,6 @@ public final class ZoharPadBridge {
         final int buttons = 0x7FDF;
         SDLControllerManager.nativeAddJoystick(DEVICE, "Zohar Touch Controls", "zohar-touch-controls", 0, 0,
                 buttons, 6, 0x3F, 0, false, false);
-        // A trigger's axis runs from -1 (let go) to 1 (pulled): at 0 the library takes it as half pulled.
-        SDLControllerManager.onNativeJoy(DEVICE, 4, -1f);
-        SDLControllerManager.onNativeJoy(DEVICE, 5, -1f);
     }
 
     public static void button(int keycode, boolean down) {
@@ -42,6 +41,13 @@ public final class ZoharPadBridge {
     /** axis: 0 and 1 the left stick, 2 and 3 the right stick, 4 and 5 the triggers (-1 let go, 1 pulled). */
     public static void axis(int axis, float value) {
         add();
+        // The library takes an axis's first value for its rest and reports nothing: without this one the first L2
+        // and R2 of a session were lost. Not in add(): the program has not opened the gamepad yet then, and the
+        // library drops the value.
+        final float rest = axis < 4 ? 0f : -1f;
+        if (!sMoved[axis])
+            SDLControllerManager.onNativeJoy(DEVICE, axis, rest);
+        sMoved[axis] = value != rest;
         SDLControllerManager.onNativeJoy(DEVICE, axis, value);
     }
 

@@ -231,6 +231,42 @@ FetchContent_MakeAvailable(smaa)
 add_library(zohar_smaa INTERFACE)
 target_include_directories(zohar_smaa SYSTEM INTERFACE "${smaa_SOURCE_DIR}/Textures")
 
+# ---- libadrenotools (another graphics driver for one program, Android) -----
+# Only the part that loads a driver in place of the phone's, with its linkernsbypass. A library of its own, which the
+# program opens when the player has chosen a driver (base/render/gpu/zr_vk_driver.cpp), and the two small ones that the
+# system's Vulkan library then finds first. android/build.sh puts them into the package.
+if(ANDROID AND CMAKE_ANDROID_ARCH_ABI STREQUAL "arm64-v8a")
+    FetchContent_Declare(libadrenotools
+        GIT_REPOSITORY https://github.com/bylaws/libadrenotools.git
+        GIT_TAG 8fae8ce254dfc1344527e05301e43f37dea2df80
+        GIT_SUBMODULES lib/linkernsbypass # aa3975893d83ef1bc84c321ec60c65fbf1287887
+        SOURCE_SUBDIR _none_)
+    FetchContent_MakeAvailable(libadrenotools)
+    add_library(zohar_linkernsbypass STATIC EXCLUDE_FROM_ALL
+        "${libadrenotools_SOURCE_DIR}/lib/linkernsbypass/android_linker_ns.cpp"
+        "${libadrenotools_SOURCE_DIR}/lib/linkernsbypass/elf_soname_patcher.cpp")
+    target_include_directories(zohar_linkernsbypass PUBLIC "${libadrenotools_SOURCE_DIR}/lib/linkernsbypass")
+    target_link_libraries(zohar_linkernsbypass PUBLIC android dl)
+    set_target_properties(zohar_linkernsbypass PROPERTIES POSITION_INDEPENDENT_CODE ON)
+    add_library(zohar_driver SHARED EXCLUDE_FROM_ALL "${libadrenotools_SOURCE_DIR}/src/driver.cpp")
+    target_include_directories(zohar_driver PRIVATE "${libadrenotools_SOURCE_DIR}/include" "${libadrenotools_SOURCE_DIR}/src")
+    target_link_libraries(zohar_driver PRIVATE zohar_linkernsbypass log)
+    set_target_properties(zohar_driver PROPERTIES OUTPUT_NAME zohar-driver)
+    # The names are those that libadrenotools asks for.
+    add_library(zohar_driver_hook_impl SHARED EXCLUDE_FROM_ALL "${libadrenotools_SOURCE_DIR}/src/hook/hook_impl.cpp")
+    target_include_directories(zohar_driver_hook_impl PRIVATE "${libadrenotools_SOURCE_DIR}/include")
+    target_link_libraries(zohar_driver_hook_impl PRIVATE zohar_linkernsbypass log)
+    set_target_properties(zohar_driver_hook_impl PROPERTIES OUTPUT_NAME hook_impl CXX_VISIBILITY_PRESET hidden)
+    add_library(zohar_driver_hook SHARED EXCLUDE_FROM_ALL "${libadrenotools_SOURCE_DIR}/src/hook/main_hook.c")
+    target_link_options(zohar_driver_hook PRIVATE -Wl,-z,global)
+    target_link_libraries(zohar_driver_hook PRIVATE zohar_driver_hook_impl)
+    set_target_properties(zohar_driver_hook PROPERTIES OUTPUT_NAME main_hook C_VISIBILITY_PRESET hidden)
+    foreach(_driver_library zohar_driver zohar_driver_hook_impl zohar_driver_hook)
+        target_link_options(${_driver_library} PRIVATE -Wl,-s)
+        set_target_properties(${_driver_library} PROPERTIES LIBRARY_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/driver")
+    endforeach()
+endif()
+
 # ---- stb (image reading and writing for tools) ----------------------------
 FetchContent_Declare(stb
     GIT_REPOSITORY https://github.com/nothings/stb.git

@@ -156,8 +156,10 @@ struct Gamepad {
     int player_index = -1; /* platform player slot (0 = player 1), -1 when unknown */
     std::string model;
     int port = -1;
+    bool on_screen = false; /* the pad drawn on a phone's screen */
     std::bitset<kPadButtonBitsetSize> buttons;
     int axes[kAxisCount] = {};
+    bool rested[kAxisCount] = {}; /* a stick or a trigger was let go since it was last moved (used_axis) */
     const Profile *profile = nullptr;
 };
 
@@ -446,12 +448,18 @@ Gamepad *pad_on_port(int index) {
     return nullptr;
 }
 
+bool has_screen_pad() {
+    return std::any_of(g.pads.begin(), g.pads.end(), [](const Gamepad &p) { return p.on_screen; });
+}
+
 /* Whether candidate should take port from current based on platform player indices (e.g. Steam
  * Input virtual gamepad slots or XInput user indices). Exact match for port wins first, then a
  * strictly lower known player index. Never displaces an exact match or breaks ties. */
 bool better_for_port(const Gamepad &candidate, const Gamepad &current, int port) {
-    if (current.player_index == port)
-        return false;
+    if (current.player_index == port || candidate.on_screen != current.on_screen)
+        return false; /* the pad drawn on the screen keeps its pad until another is used (take_first_port) */
+    if (port == 0 && g.ports[0].rule == "auto" && has_screen_pad())
+        return false; /* and so does the gamepad used last, whatever connects or goes meanwhile */
     if (candidate.player_index == port)
         return true;
     return candidate.player_index >= 0 && current.player_index >= 0 && candidate.player_index < current.player_index;
@@ -493,6 +501,55 @@ void place_unassigned() {
         if (pad.port < 0)
             place(&pad);
     }
+}
+
+/* Gives a gamepad another pad. What its toggles switched on goes off, and a source still held is no new press there. */
+void move_pad(Gamepad *pad, int port) {
+    const Profile &profile = profile_of(pad);
+    const int usual = profile.tuning.threshold;
+    auto held = [&](int source, int code, int threshold) {
+        const int amount = amount_of(source, code, pad);
+        return is_axis_source(source) ? amount * 100 >= threshold * kAxisFull : amount > 0;
+    };
+    for (size_t i = 0; i < profile.bindings.size(); i++) {
+        const ZiBinding &b = profile.bindings[i];
+        if (b.mode == ZI_MODE_HELD)
+            continue;
+        g.modes.erase(mode_key(pad->port, pad, i));
+        ModeState state;
+        state.prev = held(b.source, b.code, b.threshold ? b.threshold : usual) &&
+                     (!b.source2 || held(b.source2, b.code2, usual));
+        g.modes[mode_key(port, pad, i)] = state;
+    }
+    pad->port = port;
+}
+
+/* Where a pad is drawn on the screen, the gamepad used last has pad 1, and the one that had it takes its place. Some
+ * phones report a part of their own as a gamepad. It came first, and the buttons on the screen, or a gamepad that
+ * connected later, did nothing in the game. */
+void take_first_port(Gamepad *pad) {
+    if (pad->port == 0 || g.ports[0].rule != "auto" || !has_screen_pad())
+        return;
+    if (Gamepad *first = pad_on_port(0)) {
+        if (g.ports[0].motors[0] || g.ports[0].motors[1])
+            zp_gamepad_rumble(first->device, 0, 0, 0);
+        move_pad(first, pad->port);
+        move_pad(pad, 0);
+    } else {
+        move_pad(pad, 0);
+        place_unassigned();
+    }
+}
+
+/* Whether a stick, by both of its axes, or a trigger is moved half way from its rest now. One that rests at an end or
+ * beside the half, as those of a part that is no gamepad may, is never moved. */
+bool used_axis(Gamepad *pad, int axis, int value) {
+    const bool stick = axis < AXIS_LEFT_TRIGGER;
+    const double travel = std::hypot(value, stick ? pad->axes[axis ^ 1] : 0);
+    bool &rested = pad->rested[stick ? axis & ~1 : axis];
+    const bool used = rested && travel >= kCaptureTravel;
+    rested = !used && (rested || travel < kCaptureTravel / 2);
+    return used;
 }
 
 Gamepad *find_pad(int device) {
@@ -1063,6 +1120,8 @@ void zi_handle_event(const ZpEvent *event) {
             if (pad.family == ZI_FAMILY_GENERIC)
                 pad.family = zp_gamepad_family(pad.device); /* the platform's own knowledge, when the vendor is unknown */
             pad.player_index = event->b > 0 ? event->b - 1 : zp_gamepad_player_index(pad.device);
+            pad.on_screen = event->c != 0;
+            std::fill(std::begin(pad.rested), std::end(pad.rested), pad.on_screen);
             auto prof = g.profiles.find(pad.model);
             pad.profile = prof != g.profiles.end() ? &prof->second : g.gamepad_profile;
             g.pads.push_back(pad);
@@ -1073,6 +1132,11 @@ void zi_handle_event(const ZpEvent *event) {
         g.pads.erase(
             std::remove_if(g.pads.begin(), g.pads.end(), [&](const Gamepad &pad) { return pad.device == event->a; }),
             g.pads.end());
+        /* Pad 1 lost its gamepad: the pad drawn on the screen has it until another one is used. */
+        for (Gamepad &pad : g.pads) {
+            if (pad.on_screen && g.ports[0].rule == "auto" && !pad_on_port(0))
+                move_pad(&pad, 0);
+        }
         place_unassigned();
         break;
     case ZP_EVENT_GAMEPAD_BUTTON:
@@ -1086,6 +1150,8 @@ void zi_handle_event(const ZpEvent *event) {
                      * primary controller), let a button press on another connected gamepad claim pad 1. */
                     pad->port = 0;
                     place_unassigned();
+                } else {
+                    take_first_port(pad);
                 }
                 if (event->b >= 0 && static_cast<size_t>(event->b) < kPadButtonBitsetSize)
                     pad->buttons.set(static_cast<size_t>(event->b));
@@ -1104,6 +1170,10 @@ void zi_handle_event(const ZpEvent *event) {
                         capture_found(ZI_SOURCE_PAD_AXIS_PLUS, event->b, pad->device);
                     else if (now <= -kCaptureTravel && before > -kCaptureTravel)
                         capture_found(ZI_SOURCE_PAD_AXIS_MINUS, event->b, pad->device);
+                }
+                if (used_axis(pad, event->b, now)) {
+                    pad->axes[event->b] = 0; /* the way to here is part of this press, which counts on pad 1 */
+                    take_first_port(pad);
                 }
                 pad->axes[event->b] = now;
             }

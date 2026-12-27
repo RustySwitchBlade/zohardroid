@@ -599,6 +599,15 @@ typedef struct ZGameModule {
      * pre-rendered movie): video.cutscene_aspect applies while it is. Main thread. Null for a
      * game without in-engine cutscenes. */
     bool (*in_cutscene_view)(void);
+    /* The save on leaving the program (Android) asks before it replaces the autosave on the disk: true when that one
+     * may be further on than the game now, since an older save was loaded or a new game begun. It is kept then, until
+     * the automatic save replaces it after its minutes of play. Main thread, where autosave_write may be called.
+     * Null for a game that cannot tell: nothing is saved on leaving. */
+    bool (*autosave_behind)(void);
+    /* The program holds the whole game because the player is elsewhere: true when the hold begins, false when the game
+     * goes on. The play time stands still in between. Main thread, at the program's turn. Null for a game whose play
+     * time goes on. */
+    void (*play_held)(bool held);
 } ZGameModule;
 
 ZOHAR_EXTERN_C_END

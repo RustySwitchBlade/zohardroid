@@ -6,6 +6,9 @@
 #include "x1_save_picture.h"
 #include "x1_saves.h"
 #include "x1_text.h"
+#include "main/menu_system.h"
+#include "main/save_block.h"
+#include "main/xgl_cd.h"
 #include "main/xgl_mc.h"
 
 #include "zohar/zlog.h"
@@ -14,6 +17,18 @@
 #include <stdio.h>
 #include <string.h>
 #include <time.h>
+
+/* The date of the save this game was loaded from, all zero for a new game, and whether it has written the autosave. The
+ * live block's own date is no measure: a save by hand sets it, and a new game keeps the one of the game before. */
+static XglClock loaded_from;
+static bool written;
+
+void x1_autosave_game_begins(const unsigned char *block) {
+    memset(&loaded_from, 0, sizeof(loaded_from));
+    if (block != 0)
+        memcpy(&loaded_from, block + X1_SAVE_DATE, sizeof(loaded_from));
+    written = false;
+}
 
 const char *x1_autosave_wait_reason(void) {
     const char *reason = x1_debug_gate_wait_reason();
@@ -45,7 +60,59 @@ int x1_autosave_write(void) {
     zgs_save_picture_release(x1_save_picture_game());
     if (result != Z_OK)
         zlog_write(zlog_channel("x1"), ZLOG_ERROR, "autosave: the save cannot be written (%d)", result);
+    else
+        written = true;
     return result;
+}
+
+/* Whether date a is later than b, field by field: the date of a new game (loaded_from) is all zero. */
+static bool later(const XglClock *a, const XglClock *b) {
+    const int of_a[6] = {a->year, a->month, a->day, a->hour, a->minute, a->second};
+    const int of_b[6] = {b->year, b->month, b->day, b->hour, b->minute, b->second};
+    int i;
+
+    for (i = 0; i < 6; i++)
+        if (of_a[i] != of_b[i])
+            return of_a[i] > of_b[i];
+    return false;
+}
+
+bool x1_autosave_behind(void) {
+    static unsigned char kept[MC_SAVE_DATA_SIZE];
+    const int state = x1_autosave_slot_state(0);
+    XglClock kept_date, kept_time;
+
+    if (state == ZSV_SLOT_ABSENT)
+        return false;
+    if (state != ZSV_SLOT_VALID || x1_autosave_read(kept, sizeof(kept)) != Z_OK)
+        return true;
+    memcpy(&kept_time, kept + X1_SAVE_PLAY_TIME, sizeof(kept_time));
+    if (x1_xglClockDayTime2UInt(&kept_time) > x1_debug_play_seconds())
+        return true;
+    memcpy(&kept_date, kept + X1_SAVE_DATE, sizeof(kept_date));
+    return !written && later(&kept_date, &loaded_from);
+}
+
+/* The play time counts the time of day from a reference reading on (main/party.c, PartyTimeUpDate). The reference moves
+ * by as long as the game was held. */
+void x1_play_held(bool held) {
+    static unsigned int from;
+    static bool counting;
+    XglClock now;
+    unsigned int seconds;
+
+    x1_xglClockForget();
+    x1_xglClockRead(&now);
+    seconds = x1_xglClockDayTime2UInt(&now);
+    if (held) {
+        from = seconds;
+        counting = x1__CountTime.month != 0; /* zero before the first game of a session */
+        return;
+    }
+    /* Also when the clock was put back meanwhile: the difference wraps and moves the reference back. */
+    if (counting)
+        x1_xglClockUInt2DayTime(&x1__CountTime, x1_xglClockDayTime2UInt(&x1__CountTime) + (seconds - from));
+    counting = false;
 }
 
 int x1_autosave_slot_state(uint64_t *write_time) {

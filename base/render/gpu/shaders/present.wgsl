@@ -299,6 +299,19 @@ fn fs_blit(in: BlitOut) -> @location(0) vec4f {
     return vec4f(encode_present(color, in.position.xy), 1.0);
 }
 
+// The same picture as fs_blit where it only makes the target larger, with the nearest or the linear filter, no line
+// blend and no dither, for an 8-bit window (present_plain in zr_gpu.cpp). A phone's driver takes over a second for the
+// program above, with some at every start, and this one is a fraction of its work for each pixel.
+@fragment
+fn fs_blit_plain(in: BlitOut) -> @location(0) vec4f {
+    let size = blit.source_size.xy;
+    // As in fs_blit to the letter: written shorter, a compiler may leave out the product and the quotient, and a row of
+    // the window that falls between two rows of the target then takes the other one.
+    let point = select(source_point(in.uv), in.uv * size, all(size == blit.dest.xy));
+    let color = max(textureSampleLevel(tex, samp, point / size, 0.0).rgb, vec3f(0.0));
+    return vec4f(clamp(color, vec3f(0.0), vec3f(1.0)), 1.0);
+}
+
 struct Ui {
     window_size: vec4f, // width, height, scRGB HDR active (1 on), scRGB white scale
 }

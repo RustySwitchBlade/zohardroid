@@ -9,6 +9,7 @@
 #include <cctype>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <ctime>
 #include <filesystem>
@@ -379,6 +380,17 @@ int linux_steam_virtual_slot(SDL_JoystickID id) {
     return parse_trailing_slot(name.c_str());
 }
 #endif
+
+/* Whether a gamepad is the one that the Android version draws on the screen (android/, TouchControls.java). */
+bool on_screen_pad(SDL_JoystickID id) {
+#if defined(__ANDROID__)
+    const char *name = SDL_GetGamepadNameForID(id);
+    return name && !std::strcmp(name, "Zohar Touch Controls");
+#else
+    (void)id;
+    return false;
+#endif
+}
 
 /* Determines a gamepad's platform player index before SDL_OpenGamepad can assign an arbitrary
  * open-order index. Prefers the Steam Input virtual pad slot when present, then SDL's driver
@@ -936,6 +948,21 @@ void zp_set_window_hold_callback(ZpWindowHoldFn fn, void *user) {
 #endif
 }
 
+bool zp_low_memory(void) {
+    static const bool low = [] {
+        if (const char *env = std::getenv("ZOHAR_LOW_MEMORY"))
+            return !std::strcmp(env, "1");
+#if defined(__ANDROID__)
+        /* What the system counts: 1815 of a phone sold with 2 GB, about 2800 with 3 GB, 3700 with 4 GB. */
+        const int mib = SDL_GetSystemRAM();
+        return mib > 0 && mib < 3000;
+#else
+        return false;
+#endif
+    }();
+    return low;
+}
+
 void zp_set_surface_callback(ZpSurfaceFn fn, void *user) {
     SDL_RemoveEventWatch(surface_watch, nullptr);
     g.surface_fn = fn;
@@ -1044,6 +1071,7 @@ int zp_poll_event(ZpEvent *out) {
             out->type = ZP_EVENT_GAMEPAD_ADDED;
             out->a = static_cast<int>(e.gdevice.which);
             out->b = player_index >= 0 ? player_index + 1 : 0;
+            out->c = on_screen_pad(e.gdevice.which) ? 1 : 0;
             zp_gamepad_model(out->a, out->text, sizeof(out->text));
             return 1;
         }
@@ -1113,10 +1141,8 @@ int zp_gamepad_model(int device, char *out, size_t size) {
 
 int zp_gamepad_family(int device) {
 #if defined(__ANDROID__)
-    /* The pad drawn on the screen has the four shapes on its buttons (android/, TouchControls.java) and no maker
-     * that would tell. */
-    const char *name = SDL_GetGamepadNameForID(static_cast<SDL_JoystickID>(device));
-    if (name && !std::strcmp(name, "Zohar Touch Controls"))
+    /* The pad drawn on the screen has the four shapes on its buttons and no maker that would tell. */
+    if (on_screen_pad(static_cast<SDL_JoystickID>(device)))
         return ZP_GAMEPAD_SHAPES;
 #endif
     switch (SDL_GetGamepadTypeForID(static_cast<SDL_JoystickID>(device))) {
@@ -1298,6 +1324,17 @@ int zp_path(int which, char *out, size_t size) {
     if (!SDL_CreateDirectory(path.c_str()))
         return Z_ERROR_IO;
     return copy_path(path, out, size);
+}
+
+bool zp_private_path(char *out, size_t size) {
+#if defined(__ANDROID__)
+    const char *folder = SDL_GetAndroidInternalStoragePath();
+    return folder && copy_path(std::string(folder) + "/", out, size) == Z_OK;
+#else
+    (void)out;
+    (void)size;
+    return false;
+#endif
 }
 
 int zp_system_fallback_font(char *out, size_t size) {
@@ -1575,29 +1612,139 @@ bool zp_take_lost_document(char *out, size_t size) {
     return true;
 }
 
-FILE *zp_open_document(const char *address) {
+/* Calls a method of the activity that takes a text and returns an int. missing when it cannot be called. */
+static int android_call_with_text(const char *method, const char *argument, int missing) {
     JNIEnv *env = nullptr;
     jobject activity = nullptr;
-    if (!zp_is_document(address) || !android_activity(&env, &activity))
-        return nullptr;
-    const std::string plain(address, std::strcspn(address, "#"));
-    int fd = -1;
+    if (!android_activity(&env, &activity))
+        return missing;
+    int result = missing;
     jclass cls = env->GetObjectClass(activity);
-    jstring text = env->NewStringUTF(plain.c_str());
-    if (jmethodID id = env->GetMethodID(cls, "openDocument", "(Ljava/lang/String;)I"))
-        fd = env->CallIntMethod(activity, id, text);
+    jstring text = env->NewStringUTF(argument);
+    if (jmethodID id = env->GetMethodID(cls, method, "(Ljava/lang/String;)I"))
+        result = env->CallIntMethod(activity, id, text);
     if (env->ExceptionCheck()) {
         env->ExceptionClear();
-        fd = -1;
+        result = missing;
     }
     if (text)
         env->DeleteLocalRef(text);
     env->DeleteLocalRef(cls);
     env->DeleteLocalRef(activity);
+    return result;
+}
+
+/* A document's address without the name after it. */
+static std::string plain_address(const char *address) {
+    return std::string(address, std::strcspn(address, "#"));
+}
+
+FILE *zp_open_document(const char *address) {
+    const int fd =
+        zp_is_document(address) ? android_call_with_text("openDocument", plain_address(address).c_str(), -1) : -1;
     FILE *file = fd >= 0 ? fdopen(fd, "rb") : nullptr;
     if (!file && fd >= 0)
         close(fd);
     return file;
+}
+
+/* Calls a method of the activity that takes two texts and returns an int. missing when it cannot be called. */
+static int android_call_with_texts(const char *method, const char *first, const char *second, int missing) {
+    JNIEnv *env = nullptr;
+    jobject activity = nullptr;
+    if (!android_activity(&env, &activity))
+        return missing;
+    int result = missing;
+    jclass cls = env->GetObjectClass(activity);
+    jstring a = env->NewStringUTF(first), b = env->NewStringUTF(second);
+    if (jmethodID id = env->GetMethodID(cls, method, "(Ljava/lang/String;Ljava/lang/String;)I"))
+        result = env->CallIntMethod(activity, id, a, b);
+    if (env->ExceptionCheck()) {
+        env->ExceptionClear();
+        result = missing;
+    }
+    if (a)
+        env->DeleteLocalRef(a);
+    if (b)
+        env->DeleteLocalRef(b);
+    env->DeleteLocalRef(cls);
+    env->DeleteLocalRef(activity);
+    return result;
+}
+
+int zp_copy_from_document(const char *address, const char *path) {
+    if (!zp_is_document(address))
+        return Z_ERROR_IO;
+    const int copied = android_call_with_texts("copyFromDocument", plain_address(address).c_str(), path, 0);
+    return copied == 1 ? Z_OK : copied == -1 ? Z_ERROR_RANGE : Z_ERROR_IO;
+}
+
+bool zp_copy_to_document(const char *path, const char *address) {
+    return zp_is_document(address) &&
+           android_call_with_texts("copyToDocument", path, plain_address(address).c_str(), 0) == 1;
+}
+
+int zp_document_size(const char *address) {
+    return zp_is_document(address) ? android_call_with_text("documentSize", plain_address(address).c_str(), -1) : -1;
+}
+
+void zp_remove_document(const char *address) {
+    if (zp_is_document(address))
+        android_call_with_text("removeDocument", plain_address(address).c_str(), 0);
+}
+
+/* The request that the open chooser for a file other than a disc answers. An answer nobody waits for, after the
+ * system ended the program behind the chooser, is dropped: the player asks again, and the activity deletes the empty
+ * file that the chooser may have made. */
+struct FileRequest {
+    void (*open)(void *, const char *) = nullptr;
+    void (*save)(void *, const char *, int) = nullptr;
+    void *user = nullptr;
+};
+static std::mutex g_file_lock;
+static FileRequest g_file_request;
+
+static bool file_answer(const char *address) {
+    FileRequest request;
+    {
+        std::lock_guard<std::mutex> lock(g_file_lock);
+        std::swap(request, g_file_request);
+    }
+    const char *const chosen = address && address[0] ? address : nullptr;
+    if (request.open)
+        request.open(request.user, chosen);
+    if (request.save)
+        request.save(request.user, chosen, -1);
+    return request.open || request.save;
+}
+
+static void file_ask(const FileRequest &request, const char *method, const char *argument) {
+    file_answer(nullptr); /* one at a time: an older one was given up */
+    {
+        std::lock_guard<std::mutex> lock(g_file_lock);
+        g_file_request = request;
+    }
+    if (android_call_with_text(method, argument, 0) == 0)
+        file_answer(nullptr);
+}
+
+/* Called by the activity on its own thread, like nativeDiscChosen. */
+extern "C" JNIEXPORT jboolean JNICALL
+Java_io_github_projectzohar_android_ZoharActivity_nativeFileChosen(JNIEnv *env, jclass, jstring address) {
+    const char *chars = address ? env->GetStringUTFChars(address, nullptr) : nullptr;
+    const bool waited = file_answer(chars);
+    if (chars)
+        env->ReleaseStringUTFChars(address, chars);
+    return waited ? JNI_TRUE : JNI_FALSE;
+}
+
+void zp_open_file_dialog(ZpWindow *, const char *, void (*chosen)(void *user, const char *path), void *user) {
+    file_ask({chosen, nullptr, user}, "chooseFile", "");
+}
+
+void zp_save_file_dialog(ZpWindow *, const char *, const char *default_name, const char *const *, const char *const *,
+                         int, void (*chosen)(void *user, const char *path, int filter), void *user) {
+    file_ask({nullptr, chosen, user}, "createFile", default_name ? default_name : "");
 }
 
 void zp_perf_monitor(int fps_tenths, int cpu_percent, int gpu_hundredths_ms, int memory_mib) {
@@ -1800,6 +1947,21 @@ FILE *zp_open_document(const char *) {
     return nullptr;
 }
 
+int zp_copy_from_document(const char *, const char *) {
+    return Z_ERROR_IO;
+}
+
+bool zp_copy_to_document(const char *, const char *) {
+    return false;
+}
+
+int zp_document_size(const char *) {
+    return -1;
+}
+
+void zp_remove_document(const char *) {
+}
+
 bool zp_take_lost_document(char *, size_t) {
     return false;
 }
@@ -1853,11 +2015,13 @@ void SDLCALL dialog_done(void *userdata, const char *const *files, int) {
 }
 } // namespace
 
+#if !defined(__ANDROID__)
 void zp_open_file_dialog(ZpWindow *w, const char *title, void (*chosen)(void *user, const char *path), void *user) {
     (void)title;
     SDL_ShowOpenFileDialog(dialog_done, new DialogRequest{chosen, user, {}, {}}, w ? w->window : nullptr, nullptr, 0, nullptr,
                            false);
 }
+#endif
 
 void zp_open_file_dialog_filtered(ZpWindow *w, const char *title, const char *filter_name, const char *extensions,
                                   void (*chosen)(void *user, const char *path), void *user) {
@@ -1867,6 +2031,7 @@ void zp_open_file_dialog_filtered(ZpWindow *w, const char *title, const char *fi
     SDL_ShowOpenFileDialog(dialog_done, request, w ? w->window : nullptr, &request->filter, 1, nullptr, false);
 }
 
+#if !defined(__ANDROID__)
 namespace {
 struct SaveDialogRequest {
     void (*chosen)(void *, const char *, int);
@@ -1896,6 +2061,7 @@ void zp_save_file_dialog(ZpWindow *w, const char *title, const char *default_nam
     SDL_ShowSaveFileDialog(save_dialog_done, request, w ? w->window : nullptr, request->filters.data(), filter_count,
                            request->default_name.empty() ? nullptr : request->default_name.c_str());
 }
+#endif
 
 void zp_open_folder_dialog(ZpWindow *w, const char *title, void (*chosen)(void *user, const char *path), void *user) {
     (void)title;

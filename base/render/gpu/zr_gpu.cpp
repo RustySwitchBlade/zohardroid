@@ -2,6 +2,8 @@
 #include "zohar/zr_gpu.h"
 #include "zr_gpu_styled.h"
 #include "zr_vk_cache.h"
+#include "zr_vk_memory.h"
+#include "zr_wgsl_drop.h"
 #include "zr_wgsl_handles.h"
 #include "zp_perf_hint.h"
 
@@ -10,12 +12,16 @@
 #include "zohar/zlog.h"
 #include "zohar/zp.h"
 #include "zohar/zr_phone.h"
+#include "zohar/ztrial.h"
 
 #include <webgpu/webgpu.h>
 #include <webgpu/wgpu.h>
+#include <xxhash.h>
 
-#ifdef _WIN32
+#if defined(_WIN32) || defined(__ANDROID__)
 #include <SDL3/SDL_filesystem.h>
+#endif
+#ifdef _WIN32
 #include <SDL3/SDL_loadso.h>
 #endif
 #ifdef __linux__
@@ -29,6 +35,7 @@
 #include <chrono>
 #include <climits>
 #include <cmath>
+#include <csignal>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -356,6 +363,8 @@ struct ZrGpuPipeline {
     ZrGpuPipeline *kept_all = nullptr;
     /* That with the short program for plain draws (fs_plain of draw.wgsl), made on first use. */
     ZrGpuPipeline *plain = nullptr;
+    /* That with the filters of the movies, where the others are without (filters_apart), made on first use. */
+    ZrGpuPipeline *filtered = nullptr;
     /* Clamp pass for subtract blends on RGBA16F targets (made on first use). */
     ZrGpuPipeline *zero_clamp = nullptr;
     /* The draws of the pixels whose blend factor is above 1.0 (above_plan), made on first use. */
@@ -366,6 +375,7 @@ struct ZrGpuPipeline {
         delete above[1];
         delete kept_all;
         delete plain;
+        delete filtered;
         delete zero_clamp;
     }
 };
@@ -428,6 +438,7 @@ struct ZrGpuDevice {
     std::atomic<int> image_programs_made{0};
     std::atomic<bool> image_parallel_compile{false};
     WGPUShaderModule draw_shader = nullptr, present_shader = nullptr;
+    WGPUShaderModule draw_filter_shader = nullptr; /* the draw program with the filters (filters_apart), at first use */
     /* The draw programs of the passes with extra outputs, per set (made on first use), and
      * whether a set can be drawn: 0 not tried, 1 yes, -1 no. */
     WGPUShaderModule output_shaders[kOutputSets] = {};
@@ -445,6 +456,10 @@ struct ZrGpuDevice {
     uint64_t lighting_capacity = 0;
     WGPUBindGroup lighting_group = nullptr;
     int lighting_support = 0;
+    /* What may crash the driver itself (try_step): the notes of it, null where none are kept, and whether a step was
+     * left out because of them. known_bad: the driver is known to crash on the lighting. */
+    ZTrial *trials = nullptr;
+    bool lighting_refused = false, known_bad = false;
     /* Post-occlusion ambient occlusion for translucent draws (zr_gpu_set_occlusion): the occluded
      * variants of the draw and lit programs, their bind-group and pipeline layouts, the parameter
      * uniform buffer (k, c, cell, 0), a 2-slot bind-group cache (matching AO history ping-pong)
@@ -543,6 +558,7 @@ struct ZrGpuDevice {
     /* The draw programs of the pipelines made (zr_gpu_program_count). */
     std::vector<DrawProgram> programs;
     WGPURenderPipeline blit_pipeline = nullptr, ui_pipeline = nullptr;
+    WGPURenderPipeline blit_plain_pipeline = nullptr; /* the short program (present_plain), on a phone */
 
     Stream vertex_stream, index_stream, surface_stream, second_stream;
     std::vector<uint32_t> index_scratch; /* indices with their base vertex added */
@@ -710,6 +726,11 @@ void on_device(WGPURequestDeviceStatus status, WGPUDevice device, WGPUStringView
                    message.data ? message.data : "");
 }
 
+/* PowerVR's Rogue chips, whose driver needs the most care (Umidigi A3S: GE8300, driver 1.11). */
+bool power_vr_rogue(const ZrGpuDevice *d) {
+    return std::strstr(d->info.adapter, "PowerVR Rogue") != nullptr;
+}
+
 WGPUShaderModule make_shader(ZrGpuDevice *d, const char *source, const char *label) {
     /* The shader compiler of Mali's Vulkan driver ends the program on a function that reads a texture it was
      * handed: on Android every such function becomes copies that read the globals themselves (zr_wgsl_handles.h).
@@ -722,6 +743,17 @@ WGPUShaderModule make_shader(ZrGpuDevice *d, const char *source, const char *lab
         return asked && asked[0] == '1';
     }();
 #endif
+    /* PowerVR's driver for the Rogue chips stops the chip on a fragment stage that discards inside its functions
+     * (zr_wgsl_drop.h). ZOHAR_DROP_AT_END=0 or 1 overrides it. */
+    static const char *const drop = std::getenv("ZOHAR_DROP_AT_END");
+    std::string dropped;
+    if (drop ? drop[0] == '1' : power_vr_rogue(d)) {
+        std::string problem;
+        dropped = zr_wgsl_drop::at_end(source, "DISCARDS", &problem);
+        if (!problem.empty())
+            zlog_write(log_channel(), ZLOG_WARN, "shader %s: its discards stay, %s", label ? label : "", problem.c_str());
+        source = dropped.c_str();
+    }
     std::string rewritten;
     if (rewrite) {
         std::string problem;
@@ -1121,9 +1153,10 @@ uint64_t handle_key(const ZrGpuPipelineDesc &desc) {
     return pipeline_key(shared);
 }
 
-uint64_t pipeline_handle_key(const ZrGpuPipelineDesc &desc, int part, bool discards, bool plain = false) {
+uint64_t pipeline_handle_key(const ZrGpuPipelineDesc &desc, int part, bool discards, bool plain = false,
+                             bool filtered = false) {
     return ((handle_key(desc) * 4 + static_cast<uint64_t>(part)) * 2 + (discards ? 0 : 1)) |
-           (plain ? uint64_t(1) << 63 : 0);
+           (plain ? uint64_t(1) << 63 : 0) | (filtered ? uint64_t(1) << 62 : 0);
 }
 
 /* Whether the draws of a state may take the short program for plain draws: they write the picture alone, with nothing
@@ -1135,10 +1168,47 @@ bool plain_state(const ZrGpuPipelineDesc &desc) {
            (desc.output_write & desc.outputs) == 0 && desc.topology % 3 == ZR_TOPOLOGY_TRIANGLES;
 }
 
+/* Whether the draw programs leave out the bicubic and the Lanczos filter, which are more than the rest of them together
+ * and which the movies alone take, enlarged and with a setting for it. A phone's driver compiles the program anew for
+ * nearly every state, and some do so at every start. */
+bool filters_apart() {
+    static const bool apart = zr_phone_way("ZOHAR_LEAN_DRAWS");
+    return apart;
+}
+
 /* The draw program's source, with its parameter block as immediate data where the device takes
- * them so. */
-std::string draw_source(ZrGpuDevice *d) {
+ * them so. filters: with the two filters in any case (filters_apart). */
+std::string draw_source(ZrGpuDevice *d, bool filters = false) {
     std::string source = zr_gpu_shader_draw;
+    if (filters_apart() && !filters) {
+        const std::string whole = source;
+        const char *const kUse = "    let sf = draw_sample_filter();\n"
+                                 "    if (sf == 1u) {\n        return sample_bicubic_texel(uvc);\n    }\n"
+                                 "    if (sf == 2u) {\n        return sample_lanczos3_texel(uvc);\n    }\n";
+        const size_t from = source.find("// Mitchell-Netravali cubic weight");
+        const size_t to = source.find("// The texel draw_color samples");
+        /* What went must not be called by what stays. Where a change of draw.wgsl breaks this, the whole program is
+         * taken: it draws the same and only takes the driver longer. */
+        bool whole_again = from == std::string::npos || to == std::string::npos || from >= to;
+        if (!whole_again) {
+            const std::string gone = source.substr(from, to - from);
+            source.erase(from, to - from);
+            int uses = 0;
+            for (size_t at = source.find(kUse); at != std::string::npos; at = source.find(kUse, at)) {
+                source.erase(at, std::strlen(kUse));
+                uses++;
+            }
+            whole_again = uses != 2;
+            for (size_t at = gone.find("\nfn "); at != std::string::npos; at = gone.find("\nfn ", at + 1)) {
+                const std::string name = gone.substr(at + 4, gone.find('(', at) - at - 4);
+                whole_again = whole_again || source.find(name + "(") != std::string::npos;
+            }
+        }
+        if (whole_again) {
+            zlog_write(log_channel(), ZLOG_ERROR, "the movie filters could not be taken out of the draw program");
+            source = whole;
+        }
+    }
     if (d->immediates) {
         auto replace = [&source](const char *from, const char *to) {
             for (size_t at = source.find(from); at != std::string::npos; at = source.find(from, at + std::strlen(to)))
@@ -1577,7 +1647,9 @@ WGPUShaderModule output_shader(ZrGpuDevice *d, int outputs, bool lit) {
               "    o.color = draw_color_texel(VertexOut(in.position, surf.uv, in.color, in.fog, in.uv2, in.color2, in.fog2, in.q), surf.texel);\n";
     const char *const zero_color = lit ? "    o.color = lit_color(in);\n" : "    o.color = draw_color(in);\n";
     std::string source =
-        (lit ? lighting_source(d) : draw_source(d)) + "\n" + fields +
+        /* With the movie filters, which the monitors in Episode II's scenes take: they write depth, and so these outputs.
+         * Not on the Rogue chips, which compile every program at every start. */
+        (lit ? lighting_source(d) : draw_source(d, !power_vr_rogue(d))) + "\n" + fields +
         "\n@fragment\nfn fs_outputs(in: VertexOutputs) -> Outputs {\n    var o: Outputs;\n" +
         /* Screen-space derivatives and companion PBR samples run before color evaluation, whose
          * alpha test may discard, and are reused by both the picture color and extra outputs. */
@@ -1816,7 +1888,8 @@ static WGPURenderPipeline build_render_pipeline_handle(WGPUDevice device, const 
 /* Prepares all device-owned shaders, layouts, and descriptor fields for a draw pipeline on the main
  * thread. When p_out is non-null, fills its metadata fields too. */
 static void prepare_draw_pipeline(ZrGpuDevice *d, const ZrGpuPipelineDesc &desc, const AboveDraw *above, int part,
-                                  bool discards, bool plain, PreparedDrawPipeline &prep, ZrGpuPipeline *p_out) {
+                                  bool discards, bool plain, PreparedDrawPipeline &prep, ZrGpuPipeline *p_out,
+                                  bool filtered = false) {
     prep = {};
     const bool depth_only = desc.depth_only != 0;
     const AbovePlan plan = (!above && !depth_only) ? above_plan(desc) : AbovePlan{};
@@ -1863,6 +1936,11 @@ static void prepare_draw_pipeline(ZrGpuDevice *d, const ZrGpuPipelineDesc &desc,
         target.writeMask |= WGPUColorWriteMask_Alpha;
 
     WGPUShaderModule module = d->draw_shader;
+    if (filtered) {
+        if (!d->draw_filter_shader)
+            d->draw_filter_shader = make_shader(d, draw_source(d, true).c_str(), "draw with filters");
+        module = d->draw_filter_shader;
+    }
     const char *vertex_entry = depth_only ? "vs_depth" : "vs_main", *fragment_entry = "fs_main";
     if (!depth_only && desc.view != ZR_GPU_VIEW_NONE) {
         if (WGPUShaderModule view = view_shader(d, desc.view)) {
@@ -2029,16 +2107,16 @@ static void prepare_draw_pipeline(ZrGpuDevice *d, const ZrGpuPipelineDesc &desc,
     prep.lit = lit;
     prep.written = written != 0;
     prep.discards = eff_discards;
-    prep.key = pipeline_handle_key(desc, part, eff_discards, plain);
+    prep.key = pipeline_handle_key(desc, part, eff_discards, plain, filtered);
 }
 
 /* A pipeline of a state, or with above the draw number part (1 or 2) of the pixels whose blend
  * factor is above 1.0. */
 ZrGpuPipeline *create_pipeline(ZrGpuDevice *d, const ZrGpuPipelineDesc &desc, const AboveDraw *above = nullptr,
-                               int part = 0, bool discards = true, bool plain = false) {
+                               int part = 0, bool discards = true, bool plain = false, bool filtered = false) {
     ZrGpuPipeline *p = new ZrGpuPipeline();
     PreparedDrawPipeline prep;
-    prepare_draw_pipeline(d, desc, above, part, discards, plain, prep, p);
+    prepare_draw_pipeline(d, desc, above, part, discards, plain, prep, p, filtered);
 
     const bool new_program = std::find(d->programs.begin(), d->programs.end(), prep.program) == d->programs.end();
     if (new_program)
@@ -2186,6 +2264,38 @@ WGPUPresentMode library_present_mode(int mode) {
     }
 }
 
+/* The pipeline that puts the game's picture into the window: for every kind of it, or the short program. */
+WGPURenderPipeline make_blit(ZrGpuDevice *d, WGPUTextureFormat format, bool plain) {
+    WGPUColorTargetState target = WGPU_COLOR_TARGET_STATE_INIT;
+    target.format = format;
+    target.writeMask = WGPUColorWriteMask_All;
+    WGPUFragmentState fragment = WGPU_FRAGMENT_STATE_INIT;
+    fragment.module = d->present_shader;
+    fragment.entryPoint = sv(plain ? "fs_blit_plain" : "fs_blit");
+    fragment.targetCount = 1;
+    fragment.targets = &target;
+    WGPURenderPipelineDescriptor pd = WGPU_RENDER_PIPELINE_DESCRIPTOR_INIT;
+    pd.layout = d->blit_layout;
+    pd.vertex.module = d->present_shader;
+    pd.vertex.entryPoint = sv("vs_blit");
+    pd.primitive.topology = WGPUPrimitiveTopology_TriangleList;
+    pd.primitive.cullMode = WGPUCullMode_None;
+    pd.multisample.count = 1;
+    pd.multisample.mask = 0xFFFFFFFFu;
+    pd.fragment = &fragment;
+    return wgpuDeviceCreateRenderPipeline(d->device, &pd);
+}
+
+/* Whether the short program gives the same picture as the long one (fs_blit_plain in present.wgsl): a larger picture
+ * than the target, not of its very size, the nearest or the linear filter, no line blend, no dither, 8 bits. */
+bool present_plain(const BlitUniform &b) {
+    const bool larger = b.source_size[0] <= b.dest[0] && b.source_size[1] <= b.dest[1];
+    const bool same = b.source_size[0] == b.dest[0] && b.source_size[1] == b.dest[1];
+    const int filter = static_cast<int>(b.dest[2]);
+    return larger && !same && (filter == ZR_PRESENT_NEAREST || filter == ZR_PRESENT_LINEAR) && b.blend[0] <= 0.0f &&
+           b.blend[2] <= 0.0f && b.hdr[0] <= 0.0f;
+}
+
 void configure_surface(ZrGpuDevice *d) {
     if (!d->surface || d->surface_width <= 0 || d->surface_height <= 0)
         return;
@@ -2281,29 +2391,29 @@ void configure_surface(ZrGpuDevice *d) {
     d->surface_configured = true;
     d->hdr_active.store(format == WGPUTextureFormat_RGBA16Float, std::memory_order_relaxed);
 
-    if (format_changed || !d->blit_pipeline) {
-        if (d->blit_pipeline)
-            wgpuRenderPipelineRelease(d->blit_pipeline);
-        if (d->ui_pipeline)
-            wgpuRenderPipelineRelease(d->ui_pipeline);
+    if (format_changed || !d->ui_pipeline) {
+        for (WGPURenderPipeline *pipeline : {&d->blit_pipeline, &d->blit_plain_pipeline, &d->ui_pipeline}) {
+            if (*pipeline)
+                wgpuRenderPipelineRelease(*pipeline);
+            *pipeline = nullptr;
+        }
+        /* A phone gets the long program with the first picture that needs it. */
+        static const bool plain = zr_phone_way("ZOHAR_PLAIN_PRESENT");
+        (plain ? d->blit_plain_pipeline : d->blit_pipeline) = make_blit(d, format, plain);
         WGPUColorTargetState target = WGPU_COLOR_TARGET_STATE_INIT;
         target.format = format;
         target.writeMask = WGPUColorWriteMask_All;
         WGPUFragmentState fragment = WGPU_FRAGMENT_STATE_INIT;
         fragment.module = d->present_shader;
-        fragment.entryPoint = sv("fs_blit");
         fragment.targetCount = 1;
         fragment.targets = &target;
         WGPURenderPipelineDescriptor pd = WGPU_RENDER_PIPELINE_DESCRIPTOR_INIT;
-        pd.layout = d->blit_layout;
         pd.vertex.module = d->present_shader;
-        pd.vertex.entryPoint = sv("vs_blit");
         pd.primitive.topology = WGPUPrimitiveTopology_TriangleList;
         pd.primitive.cullMode = WGPUCullMode_None;
         pd.multisample.count = 1;
         pd.multisample.mask = 0xFFFFFFFFu;
         pd.fragment = &fragment;
-        d->blit_pipeline = wgpuDeviceCreateRenderPipeline(d->device, &pd);
 
         WGPUVertexAttribute attributes[3] = {WGPU_VERTEX_ATTRIBUTE_INIT, WGPU_VERTEX_ATTRIBUTE_INIT,
                                              WGPU_VERTEX_ATTRIBUTE_INIT};
@@ -3815,16 +3925,21 @@ const uint32_t kSlowUploadMibPerSecond = ZR_GPU_SLOW_UPLOAD_MIB_S;
 
 /* Times one queue write of a few megabytes, the path that the vertex, index and parameter
  * streams and the texture writes take, and returns its rate. A small write first places the
- * library's upload block, so that the timed write measures the copy. The writes reach the
- * device with the next submission and are never drawn. */
+ * library's upload block, so that the timed write measures the copy. Where the library takes small
+ * blocks (zr_vk_memory.h), the first large write can still make one, so the faster of two counts.
+ * The writes reach the device with the next submission and are never drawn. */
 uint32_t measure_upload_rate(ZrGpuDevice *d) {
     const uint64_t bytes = 4 * 1024 * 1024;
     std::vector<uint8_t> data(bytes, 0);
     WGPUBuffer probe = make_buffer(d, bytes, WGPUBufferUsage_Vertex | WGPUBufferUsage_CopyDst);
     wgpuQueueWriteBuffer(d->queue, probe, 0, data.data(), 64 * 1024);
-    const auto start = std::chrono::steady_clock::now();
-    wgpuQueueWriteBuffer(d->queue, probe, 0, data.data(), bytes);
-    const double seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
+    double seconds = 0;
+    for (int i = 0; i < 2; i++) {
+        const auto start = std::chrono::steady_clock::now();
+        wgpuQueueWriteBuffer(d->queue, probe, 0, data.data(), bytes);
+        const double one = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
+        seconds = i == 0 ? one : std::min(seconds, one);
+    }
     wgpuBufferRelease(probe);
     const double rate = static_cast<double>(bytes) / (1024.0 * 1024.0) / std::max(seconds, 1e-9);
     return static_cast<uint32_t>(std::min(rate, 4.0e9));
@@ -4155,10 +4270,48 @@ void zr_gpu_last_failure(ZrGpuFailure *out) {
     *out = g_failure;
 }
 
+#ifdef __ANDROID__
+/* Raised by hand when a new version of the lighting's programs or of the graphics library may do on a driver that has
+ * crashed on them: they are tried there once more. */
+constexpr int kTrialRound = 2;
+
+/* The notes of what may crash the driver, for the device of a game. They belong to the graphics chip and its driver.
+ * ZOHAR_GPU_TRIALS=0 keeps none and tries everything; ZOHAR_GPU_DRIVER="NAME/WORDS" stands in for the driver's name
+ * and words, to test what another phone does. */
+static void open_trials(ZrGpuDevice *d, std::string words) {
+    std::string name = d->info.adapter;
+    if (const char *other = std::getenv("ZOHAR_GPU_DRIVER"); other && std::strchr(other, '/')) {
+        name.assign(other, std::strchr(other, '/'));
+        words = std::strchr(other, '/') + 1;
+    }
+    for (char &c : words)
+        c = c == '\n' || c == '\r' ? ' ' : c;
+    zlog_write(log_channel(), ZLOG_INFO, "driver: %s: %s", name.c_str(),
+               words.empty() ? "it says nothing" : words.c_str());
+    if (const char *env = std::getenv("ZOHAR_GPU_TRIALS"); env && env[0] == '0')
+        return;
+    d->known_bad = zr_gpu_lighting_known_bad(name.c_str(), words.c_str());
+    char root[1024];
+    if (zp_path(ZP_PATH_CACHE, root, sizeof(root)) != Z_OK)
+        return;
+    const std::string folder = std::string(root) + "shaders";
+    if (!SDL_CreateDirectory(folder.c_str()))
+        return;
+    d->trials =
+        ztrial_open(folder + "/game.steps", std::to_string(kTrialRound) + " " + name + " " + words, ztrial_last_end());
+}
+#endif
+
 static ZrGpuDevice *create_device(const ZpNativeHandle *native_window, int width, int height,
                                   int backend_preference, bool timers) {
 #ifdef __ANDROID__
     zr_vk_cache::use(timers ? "game" : "menus");
+#if !defined(ZOHAR_WGPU_HAS_MEMORY_HINTS) && defined(__aarch64__)
+    /* A menu needs little anywhere. A game that has the memory keeps the large blocks, of which it fills several. */
+    zr_vk_memory::use(!timers           ? zr_vk_memory::BLOCKS_SMALL
+                      : zp_low_memory() ? zr_vk_memory::BLOCKS_GROWING
+                                        : zr_vk_memory::BLOCKS_LARGE);
+#endif
 #endif
 #ifdef _WIN32
     /* On Windows, prefer Direct3D 12 by default when dxcompiler.dll is beside the program, falling
@@ -4253,6 +4406,14 @@ static ZrGpuDevice *create_device(const ZpNativeHandle *native_window, int width
         default: break;
         }
         std::snprintf(d->info.backend, sizeof(d->info.backend), "%s", backend);
+#ifdef __ANDROID__
+        /* The driver's own words, which name its compiler: every phone has a driver of its own. */
+        std::string words;
+        if (adapter_info.description.data && adapter_info.description.length != WGPU_STRLEN)
+            words.assign(adapter_info.description.data, adapter_info.description.length);
+        if (timers)
+            open_trials(d, words);
+#endif
         wgpuAdapterInfoFreeMembers(adapter_info);
     }
 
@@ -4357,9 +4518,12 @@ static ZrGpuDevice *create_device(const ZpNativeHandle *native_window, int width
         return nullptr;
     }
     d->queue = wgpuDeviceGetQueue(d->device);
-    d->upload_rate_mib_s = measure_upload_rate(d);
-    g_upload_probe_mib_s.store(std::max<uint32_t>(d->upload_rate_mib_s, 1), std::memory_order_relaxed);
-    if (d->upload_rate_mib_s < kSlowUploadMibPerSecond)
+    /* A menu sends too little for the rate to matter. */
+    if (timers) {
+        d->upload_rate_mib_s = measure_upload_rate(d);
+        g_upload_probe_mib_s.store(std::max<uint32_t>(d->upload_rate_mib_s, 1), std::memory_order_relaxed);
+    }
+    if (timers && d->upload_rate_mib_s < kSlowUploadMibPerSecond)
         zlog_write(log_channel(), ZLOG_WARN,
                    "uploads run at %u MiB/s, far below the rate of host memory: the graphics library's upload "
                    "memory landed badly in the mappable window of video memory, which other programs are using "
@@ -4396,9 +4560,9 @@ static ZrGpuDevice *create_device(const ZpNativeHandle *native_window, int width
     d->surface_height = height;
     configure_surface(d);
     zlog_write(log_channel(), ZLOG_INFO,
-               "adapter: %s (%s), largest texture %u, draw parameters %s, uploads at %u MiB/s", d->info.adapter,
+               "adapter: %s (%s), largest texture %u, draw parameters %s, uploads at %s", d->info.adapter,
                d->info.backend, d->info.max_texture_size, d->immediates ? "as immediate data" : "in a uniform buffer",
-               d->upload_rate_mib_s);
+               timers ? (std::to_string(d->upload_rate_mib_s) + " MiB/s").c_str() : "a rate not measured for menus");
     const ZrGpuComputeCaps &c = d->compute;
     zlog_write(log_channel(), ZLOG_INFO,
                "compute: timestamps %s, %u storage buffers of up to %llu MiB per stage, buffers up to %llu "
@@ -4425,6 +4589,8 @@ ZrGpuDevice *zr_gpu_create_for_menus(const ZpNativeHandle *native_window, int wi
 void zr_gpu_destroy(ZrGpuDevice *d) {
     if (!d)
         return;
+    ztrial_close(d->trials);
+    d->trials = nullptr;
     if (d->device) {
         for (const Cmd &cmd : d->commands) {
             if (cmd.group)
@@ -4446,6 +4612,8 @@ void zr_gpu_destroy(ZrGpuDevice *d) {
             zr_gpu_texture_destroy(d, d->white);
         if (d->blit_pipeline)
             wgpuRenderPipelineRelease(d->blit_pipeline);
+        if (d->blit_plain_pipeline)
+            wgpuRenderPipelineRelease(d->blit_plain_pipeline);
         if (d->ui_pipeline)
             wgpuRenderPipelineRelease(d->ui_pipeline);
         for (WGPUBuffer buffer :
@@ -4482,6 +4650,8 @@ void zr_gpu_destroy(ZrGpuDevice *d) {
         }
         if (d->draw_shader)
             wgpuShaderModuleRelease(d->draw_shader);
+        if (d->draw_filter_shader)
+            wgpuShaderModuleRelease(d->draw_filter_shader);
         for (WGPUShaderModule module : d->output_shaders) {
             if (module)
                 wgpuShaderModuleRelease(module);
@@ -5520,6 +5690,9 @@ int zr_gpu_warm_draw_programs(ZrGpuDevice *d, const ZrGpuWarmDesc *desc, bool (*
     if (!d || !desc)
         return 0;
     const auto start = std::chrono::steady_clock::now();
+#ifdef __ANDROID__
+    zr_vk_cache::save_soon(false); /* the vertex stage took a phone 14 s: they outlive a crash from here on */
+#endif
     /* What the device draws, asked first: a question not asked before builds pipelines of its
      * own, which are not counted here and get no call of between. */
     const bool lit = desc->lighting && zr_gpu_lighting_supported(d);
@@ -6688,10 +6861,70 @@ bool zr_gpu_outputs_supported(ZrGpuDevice *d, int outputs) {
     return true;
 }
 
+/* Whether a step that may crash the driver is to be tried. Then it is noted as under way, and step_over has to
+ * follow. version: of what the step tries. ZOHAR_GPU_TRIAL_CRASH=STEP crashes in its place, for tests. */
+static bool try_step(ZrGpuDevice *d, const char *step, uint64_t version) {
+    if (d->known_bad || ztrial_crashes(d->trials, step) > 0) {
+        d->lighting_refused = true;
+        zlog_write(log_channel(), ZLOG_WARN, "%s: left out, %s", step,
+                   d->known_bad ? "this graphics driver is known to crash on it"
+                                : "it failed with this graphics driver before");
+        return false;
+    }
+    if (d->trials && !ztrial_has_passed(d->trials, step, version)) {
+#ifdef __ANDROID__
+        /* What was compiled up to here is not lost with a crash. */
+        zr_vk_cache::save_now(false);
+#endif
+        ztrial_begin(d->trials, step);
+        zlog_write(log_channel(), ZLOG_INFO, "%s: tried for the first time with this graphics driver", step);
+    }
+    if (const char *crash = std::getenv("ZOHAR_GPU_TRIAL_CRASH"); crash && !std::strcmp(crash, step))
+        std::raise(SIGSEGV);
+    return true;
+}
+
+/* A driver that gives up on a program may take the device with it (PowerVR GE8300: it is lost, and the library ends
+ * the process at the next call), so that a second failure leaves the step out. Not where it has worked before. */
+static void step_over(ZrGpuDevice *d, const char *step, uint64_t version, bool worked) {
+    if (!d->trials || ztrial_has_passed(d->trials, step, version))
+        return;
+    if (worked)
+        ztrial_passed(d->trials, step, version);
+    else
+        ztrial_failed(d->trials, step);
+}
+
+bool zr_gpu_lighting_known_bad(const char *adapter, const char *driver) {
+    /* Compiling the lighting's program ends the process in the driver's compiler (QGLCLinkProgram). Seen on a Galaxy
+     * Note 20 5G (issue 2 of Zohardroid); Godot leaves its large programs out for the same compiler. */
+    return std::strstr(adapter, "Adreno (TM) 650") && std::strstr(driver, "EV031.32.02.");
+}
+
+bool zr_gpu_soft_particles(const ZrGpuDevice *d) {
+    static const char *const env = std::getenv("ZOHAR_SOFT_PARTICLES");
+    return env ? env[0] == '1' : !power_vr_rogue(d);
+}
+
+bool zr_gpu_vertex_stage_known_bad(const char *adapter) {
+    /* The vertex stage's self test gives other results on a GE8300 (Umidigi A3S), after its programs took the driver 105
+     * seconds. The other Rogue chips were not tried, but nothing compiled is kept there (zr_vk_cache.cpp), so that they
+     * would pay for these programs at every start. */
+    return std::strstr(adapter, "PowerVR Rogue") != nullptr;
+}
+
+bool zr_gpu_lighting_refused(ZrGpuDevice *d) {
+    return d->lighting_refused;
+}
+
 bool zr_gpu_lighting_supported(ZrGpuDevice *d) {
     if (d->lighting_support != 0)
         return d->lighting_support > 0;
     d->lighting_support = -1;
+    const std::string source = lighting_source(d);
+    const uint64_t version = XXH3_64bits(source.data(), source.size());
+    if (!try_step(d, "lighting", version))
+        return false;
     ZrGpuPipelineDesc desc = {};
     desc.color_mask = ZR_COLOR_MASK_RGB | ZR_COLOR_MASK_ALPHA;
     desc.has_depth = 1;
@@ -6699,7 +6932,9 @@ bool zr_gpu_lighting_supported(ZrGpuDevice *d) {
     desc.lighting = 1;
     wgpuDevicePushErrorScope(d->device, WGPUErrorFilter_Validation);
     const bool made = zr_gpu_pipeline_get(d, &desc)->pipeline != nullptr;
-    if (!scope_passed(d) || !made) {
+    const bool valid = scope_passed(d);
+    step_over(d, "lighting", version, valid && made);
+    if (!valid || !made) {
         auto it = d->pipelines.find(pipeline_key(desc));
         if (it != d->pipelines.end()) {
             delete it->second;
@@ -6901,6 +7136,13 @@ bool plain_fits(const ZrGpuPipeline *p, const ZrGpuDrawParams &params, const Dra
     return plain_state(p->desc) && textured != 0 && params.tfx == 0 && !params.fog_enable && params.alpha_aa == 0 &&
            params.sample_filter == 0 && (u.packed0[1] & ~0xBu) == 0 && u.light[1] == 0 && u.levels[2] == 0.0f &&
            u.levels[3] >= 0.0f && u.bias[0] == 0.0f && u.bias[1] == 0.0f;
+}
+
+/* The pipeline of a draw that takes one of the movies' filters, where the usual one is without (filters_apart). */
+ZrGpuPipeline *filtered_pipeline(ZrGpuDevice *d, ZrGpuPipeline *p) {
+    if (!p->filtered)
+        p->filtered = create_pipeline(d, p->desc, nullptr, 0, true, false, true);
+    return p->filtered;
 }
 
 /* The pipeline of a draw that keeps every pixel: without discards, so that the depth test runs before its fragment
@@ -7165,7 +7407,10 @@ void record_draw(ZrGpuDevice *d, ZrGpuPipeline *p, ZrGpuTexture *texture, int sa
     if (plan.count == 0) {
         /* A draw that keeps every pixel takes the pipeline without discards, whose depth test runs
          * before its fragment stage. */
-        if (params->alpha_test == ZR_ATEST_ALWAYS && !params->alpha_test_invert && p->desc.view == ZR_GPU_VIEW_NONE) {
+        if (params->sample_filter != 0 && filters_apart() && plain_state(p->desc)) {
+            cmd.pipeline = filtered_pipeline(d, p);
+        } else if (params->alpha_test == ZR_ATEST_ALWAYS && !params->alpha_test_invert &&
+                   p->desc.view == ZR_GPU_VIEW_NONE) {
             cmd.pipeline = kept_all_pipeline(d, p, *params, u);
         }
         emit_draw(cmd, u, cmd.pipeline, 0u);
@@ -7177,7 +7422,10 @@ void record_draw(ZrGpuDevice *d, ZrGpuPipeline *p, ZrGpuTexture *texture, int sa
      * draw.wgsl), where the alpha can reach above 128 at all. */
     const bool by_fix = p->desc.blend_c % 4 == ZR_SEL_FIX;
     if (by_fix ? params->fix <= 128 : draw_alpha_high(d, texture, params, indexed, first, count, vertex_buffer) <= 128.25) {
-        if (params->alpha_test == ZR_ATEST_ALWAYS && !params->alpha_test_invert && p->desc.view == ZR_GPU_VIEW_NONE) {
+        if (params->sample_filter != 0 && filters_apart() && plain_state(p->desc)) {
+            cmd.pipeline = filtered_pipeline(d, p);
+        } else if (params->alpha_test == ZR_ATEST_ALWAYS && !params->alpha_test_invert &&
+                   p->desc.view == ZR_GPU_VIEW_NONE) {
             cmd.pipeline = kept_all_pipeline(d, p, *params, u);
         }
         emit_draw(cmd, u, cmd.pipeline, 0u);
@@ -8218,7 +8466,10 @@ void record_present(ZrGpuDevice *d, WGPUCommandEncoder encoder, WGPUTextureView 
         blit.hdr[0] = surface_hdr ? 2.0f : (surface_10bit ? 1.0f : 0.0f);
         blit.hdr[1] = hdr_scale;
         wgpuQueueWriteBuffer(d->queue, d->blit_uniform_buffer, 0, &blit, sizeof(blit));
-        wgpuRenderPassEncoderSetPipeline(pass, d->blit_pipeline);
+        const bool plain = d->blit_plain_pipeline && present_plain(blit);
+        if (!plain && !d->blit_pipeline)
+            d->blit_pipeline = make_blit(d, d->surface_format, false);
+        wgpuRenderPassEncoderSetPipeline(pass, plain ? d->blit_plain_pipeline : d->blit_pipeline);
         wgpuRenderPassEncoderSetBindGroup(pass, 0, present_group ? present_group : texture_group(d, game_target, sampler),
                                           0, nullptr);
         wgpuRenderPassEncoderSetBindGroup(pass, 1, d->blit_uniform_group, 0, nullptr);
@@ -9287,11 +9538,18 @@ bool zr_gpu_shadows_supported(ZrGpuDevice *d) {
     d->shadow_support = -1;
     if (!zr_gpu_lighting_supported(d))
         return false;
+    const std::string source =
+        std::string(zr_gpu_shader_shadow) + zr_gpu_shader_shadow_receiver + zr_gpu_shader_shadow_tiles;
+    const uint64_t version = XXH3_64bits(source.data(), source.size());
+    if (!try_step(d, "shadows", version))
+        return false;
     wgpuDevicePushErrorScope(d->device, WGPUErrorFilter_Validation);
     bool made = make_shadow_pipelines(d);
     make_lighting_layouts(d);
     made = made && d->shadow_blank;
-    if (!scope_passed(d) || !made) {
+    made = scope_passed(d) && made;
+    step_over(d, "shadows", version, made);
+    if (!made) {
         zlog_write(log_channel(), ZLOG_WARN, "shadow maps cannot be drawn on this device");
         return false;
     }

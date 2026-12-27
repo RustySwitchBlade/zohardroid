@@ -253,4 +253,6 @@ const ZGameModule x1_game_module = {
     ZGAME_PICTURE_REFLECTIONS,
     &x1_achievements,
     x1_debug_in_cutscene_view,
+    x1_autosave_behind,
+    x1_play_held,
 };

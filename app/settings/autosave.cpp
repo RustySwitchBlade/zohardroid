@@ -8,6 +8,7 @@
 #include "zohar/zp.h"
 #include "zohar/zrt.h"
 
+#include <algorithm>
 #include <cstdio>
 #include <cstring>
 
@@ -30,10 +31,12 @@ struct AutosaveRuntime {
     void *notify_user = nullptr;
     int log = 0;
     AutosaveTimer timer;
-    uint64_t frames = 0;              /* the logic frames counted up to the last turn */
-    const char *reason = nullptr;     /* why the game cannot save now, from the last question */
+    uint64_t allowed_ns = 0;             /* play since the game last did not allow a save */
+    uint64_t frames = 0;                 /* the logic frames counted up to the last turn */
+    const char *reason = nullptr;        /* why the game cannot save now, from the last question */
     const char *logged_reason = nullptr; /* the reason last written to the log */
     int written = 0, failed = 0;
+    int failed_in_a_row = 0;
 };
 
 void autosave_register_options(ZcfgRegistry *r, AutosaveOptions *out) {
@@ -83,6 +86,11 @@ AutosaveStep autosave_timer_step(AutosaveTimer *t, uint64_t played_ns, uint64_t 
     return AUTOSAVE_NOW;
 }
 
+bool autosave_leave_due(const AutosaveTimer &t, uint64_t allowed_ns, uint64_t interval_ns) {
+    return interval_ns != 0 && t.played_ns >= std::min(kAutosaveLeaveNs, interval_ns) &&
+           allowed_ns >= kAutosaveSettleNs;
+}
+
 void autosave_timer_done(AutosaveTimer *t, bool ok, uint64_t interval_ns) {
     t->asked = false;
     t->waiting = false;
@@ -111,6 +119,28 @@ int run_autosave_action(void *user, const int *values, const char *const *texts,
     }
     std::snprintf(result, size, "%s", ui_text("autosave.action.asked"));
     return Z_OK;
+}
+
+/* Writes the save, tells the player and starts the count again. */
+void save_now(AutosaveRuntime *a, uint64_t interval) {
+    const uint64_t start = zp_time_ns();
+    const int result = a->game->autosave_write();
+    const uint64_t took_us = (zp_time_ns() - start) / 1000;
+    const bool ok = result == Z_OK;
+    autosave_timer_done(&a->timer, ok, interval);
+    if (ok) {
+        a->written++;
+        a->failed_in_a_row = 0;
+        zlog_write(a->log, ZLOG_INFO, "automatic save written at logic frame %llu in %llu us",
+                   static_cast<unsigned long long>(a->frames), static_cast<unsigned long long>(took_us));
+        if (a->notify && (!a->options.notice || zcfg_get_bool(a->options.notice)))
+            a->notify(a->notify_user, ui_text("autosave.notice"));
+    } else {
+        a->failed++;
+        zlog_write(a->log, ZLOG_ERROR, "automatic save failed (%d): it is tried again after a minute of play", result);
+        if (a->notify && a->failed_in_a_row++ % 5 == 0) /* not every minute while the storage stays full */
+            a->notify(a->notify_user, ui_text("autosave.failed"));
+    }
 }
 
 void register_action() {
@@ -169,6 +199,7 @@ void autosave_turn(AutosaveRuntime *a) {
     const int fields = a->game->fields_per_frame > 0 ? a->game->fields_per_frame : 2;
     const uint64_t played = new_frames * static_cast<uint64_t>(fields) * zrt_clock_field_period_ns();
     const uint64_t interval = autosave_interval_ns(a->options, a->deterministic);
+    a->allowed_ns = game_ready(a) ? a->allowed_ns + played : 0;
     AutosaveStep step = autosave_timer_step(&a->timer, played, interval, game_ready, a);
     if (step == AUTOSAVE_WAIT) {
         if (!a->reason)
@@ -180,21 +211,18 @@ void autosave_turn(AutosaveRuntime *a) {
         return;
     }
     a->logged_reason = nullptr;
-    if (step != AUTOSAVE_NOW)
+    if (step == AUTOSAVE_NOW)
+        save_now(a, interval);
+}
+
+void autosave_leave(AutosaveRuntime *a) {
+    const uint64_t interval = autosave_interval_ns(a->options, a->deterministic);
+    if (!a->game->autosave_write || !autosave_leave_due(a->timer, a->allowed_ns, interval) || !game_ready(a))
         return;
-    const uint64_t start = zp_time_ns();
-    const int result = a->game->autosave_write();
-    const uint64_t took_us = (zp_time_ns() - start) / 1000;
-    const bool ok = result == Z_OK;
-    autosave_timer_done(&a->timer, ok, interval);
-    if (ok) {
-        a->written++;
-        zlog_write(a->log, ZLOG_INFO, "automatic save written at logic frame %llu in %llu us",
-                   static_cast<unsigned long long>(frames), static_cast<unsigned long long>(took_us));
-        if (a->notify && (!a->options.notice || zcfg_get_bool(a->options.notice)))
-            a->notify(a->notify_user, ui_text("autosave.notice"));
-    } else {
-        a->failed++;
-        zlog_write(a->log, ZLOG_ERROR, "automatic save failed (%d): it is tried again after a minute of play", result);
+    if (!a->game->autosave_behind || a->game->autosave_behind()) {
+        zlog_write(a->log, ZLOG_INFO, "the player leaves the program: the autosave may be further on and is kept");
+        return;
     }
+    zlog_write(a->log, ZLOG_INFO, "the player leaves the program: it is saved now");
+    save_now(a, interval);
 }

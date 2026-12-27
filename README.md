@@ -14,9 +14,9 @@
 
 | | |
 | --- | --- |
-| **Episode I** | Playable on a Pixel 8 Pro: converting the disc, the title screen, loading a save, walking in the first scene and several battles have been tested. Long sessions and saving inside the game have not. |
+| **Episode I** | Playable on a Pixel 8 Pro: converting the disc, the title screen, loading a save, walking in the first scene, and half an hour of battles and changing places without a break have been tested. Playing the whole story has not. |
 | **Episodes II and III** | Never tried on Android yet. |
-| **Phones** | Tested on a Pixel 8 Pro. A player confirmed that the app opens on a Samsung Galaxy Note 20 5G. Other phones, handhelds and real gamepads haven't been tried, so reports are welcome. |
+| **Phones** | Tested on a Pixel 8 Pro. On a Samsung Galaxy Note 20 5G, Episode I [crashed at the start](https://github.com/RustySwitchBlade/zohardroid/issues/2) in 0.4.3-android10 with some lighting settings. With those switched off, a player got it running. This version should no longer crash there, but nobody has tried it on that phone yet. On an Umidigi A3S with 2 GB of memory the game starts, but a field scene and a battle ran at only 6 to 9 pictures a second, which is too slow to play. Other phones, handhelds and real gamepads haven't been tried, so reports are welcome. |
 
 What this fork adds to the original:
 
@@ -24,6 +24,20 @@ What this fork adds to the original:
 - Converting your disc right on the phone, without a computer. Packed discs (`.7z`, `.zip`) work too.
 - *Steady 60 fps*, a setting that is off by default. It runs the game at 60 fps and, at higher resolutions such as 1080p, lowers the resolution when your phone can't keep up.
 - *Report a problem*, which fills in a bug report with your phone's details and lets you read it before anything is sent
+
+New in 0.4.3-android11:
+
+- The game's memory grows more slowly. On the Pixel 8 Pro it grew from 1.1 to 2.5 GB in half an hour before, and now from 1.0 to 1.6 GB in a quarter of an hour. In a very long session Android could still close the app.
+- Your saves can move to another phone: **Settings > Saves > Import and export saves > Back up all saves** makes one `.zip`, and *Import saves* takes it back. Memory card images and `.psu` and `.max` files can be imported too.
+- On Snapdragon phones you can choose another graphics driver, such as Turnip, in the Graphics settings. Nobody has tried it on such a phone yet.
+- The launcher needs about half the memory it did (measured on an Umidigi A3S).
+- The game saves when you leave the app, because Android often closes apps in the background. It uses the AUTOSAVE slot, in Episode I only for now, and only while *Autosave* is on and you walk around. If there is an autosave already and you load an older save or begin a new game, leaving the app doesn't replace it and saves nothing. The next regular autosave does replace it, within about 10 minutes of play unless you changed that.
+- A message tells you when an autosave fails, for example because the storage is full.
+- Time outside the app no longer counts as play time in Episode I.
+- Touch buttons work when Android reports a part of your phone as a gamepad, and the first press of L2 and R2 no longer gets lost.
+- If your phone's graphics driver crashes on a lighting or shadow effect, the app leaves that effect off after that (on Android 10 after a second crash) and tells you. The driver version from the crash report of a Galaxy Note 20 5G is recognized from the first start.
+- After two crashes in a row while starting (four on Android 10), the game tries safe graphics settings, and keeps them only if they work.
+- On an Umidigi A3S, the only phone with a PowerVR chip that was tried, the app and the game now start every time. Before, only the first start worked. It takes about half a minute to the title screen, and smoke and dust have hard edges where they meet the scene, as on the PlayStation 2. Leave ambient occlusion and glow off there: they stop the game.
 
 New in 0.4.3-android10:
 
@@ -60,11 +74,11 @@ Achievements and the version check need the internet. Some phones let you decide
 2. Copy your disc image to the phone, for example into the folder `Download`.
 3. Open the app, press **Play**, then **Select file**, and choose your disc image.
 4. Press **Convert**. This can take 15 minutes or more, so keep the app open and plug the phone in if you can. If it gets interrupted, the next conversion continues where it stopped. You can delete the disc image afterwards.
-5. Press **Play**. The first start takes a minute or more while it compiles the shaders. Later starts are much faster.
+5. Press **Play**. The first start takes a minute or more while it compiles the shaders. Later starts are much faster, except on phones with a PowerVR Rogue chip, which compile them at every start.
 
 Did you already convert the disc with [Project Zohar](https://github.com/OpokXeno/project-zohar) on a computer? Then you can [copy the result to the phone](android/README.md#game-data) instead.
 
-To update, install the new `.apk` over the old one. Your game data, saves and settings stay. **Uninstalling the app deletes them.**
+To update, install the new `.apk` over the old one. Your game data, saves and settings stay. The first start after an update can take a minute or more again. **Uninstalling the app deletes them.**
 
 ## Found a problem?
 

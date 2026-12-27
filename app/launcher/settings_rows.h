@@ -42,6 +42,8 @@ enum SettingsLink {
     SETTINGS_LINK_IMPORT,   /* import saves into the row's game */
     SETTINGS_LINK_EXPORT,   /* export the row's save */
     SETTINGS_LINK_EXPORT_ALL, /* export every save of the row's game into a card image */
+    SETTINGS_LINK_BACKUP,   /* export every save of the row's game, the automatic one too, into a .zip */
+    SETTINGS_LINK_DRIVER,   /* choose another graphics driver (driver_pick.h) */
     SETTINGS_LINK_LICENSES, /* open the row's folder of licenses */
     SETTINGS_LINK_ACCOUNT,  /* sign in to RetroAchievements, or out */
     SETTINGS_LINK_PORTABLE,  /* toggle portable.txt beside the executable */
@@ -119,6 +121,8 @@ struct SettingsRows {
 #endif
     std::vector<std::pair<std::string, std::string>> games; /* id and label */
     std::function<std::vector<SettingsSaves>()> saves;      /* reads the saves of each game that can move them */
+    /* The name of the player's graphics driver, "" for the phone's own. Null where none can be chosen. */
+    std::function<std::string()> driver;
     std::vector<SettingsComponent> components;
     /* What the system has, read when a category is shown. The sound devices are read at the first change
      * of the device, because reading them starts the system's sound. */

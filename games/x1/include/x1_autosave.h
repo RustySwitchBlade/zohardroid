@@ -7,6 +7,7 @@
 #ifndef X1_AUTOSAVE_H
 #define X1_AUTOSAVE_H
 
+#include <stdbool.h>
 #include <stdint.h>
 
 /* ZGameModule.autosave_wait_reason: null in a field with the player in control, where the field
@@ -14,6 +15,13 @@
 const char *x1_autosave_wait_reason(void);
 /* ZGameModule.autosave_write. */
 int x1_autosave_write(void);
+/* ZGameModule.autosave_behind: true when the autosave on the disk has more play time than the game now, or is newer
+ * than the save this game was loaded from (a new game has none) and was not written by it. */
+bool x1_autosave_behind(void);
+/* A game begins, for x1_autosave_behind: block is the save it was loaded from, null for a new game. */
+void x1_autosave_game_begins(const unsigned char *block);
+/* ZGameModule.play_held. */
+void x1_play_held(bool held);
 
 /* For the save and load screen. */
 /* 1 when the screen shows the autosave entry: the automatic save is on, or an autosave exists. */

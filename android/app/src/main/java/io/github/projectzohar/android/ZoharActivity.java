@@ -57,14 +57,29 @@ public class ZoharActivity extends SDLActivity {
     private boolean mSeenGame;
     /** This is a game session, not the launcher. */
     private boolean mGame;
+    /** How the game session before this one ended (CrashWatch.lastGameEnd). */
+    private String mLastEnd = "";
 
     @Override
     protected String[] getLibraries() {
         return new String[] {"SDL3", "main"};
     }
 
+    /** What this activity was started with, and in a game session how the last one ended (ztrial.h). */
     @Override
     protected String[] getArguments() {
+        final String[] args = startArguments();
+        if (mLastEnd.isEmpty())
+            return args;
+        final String[] all = java.util.Arrays.copyOf(args, args.length + 2);
+        // Before the others: one that a test gives by hand goes over it.
+        System.arraycopy(args, 0, all, 2, args.length);
+        all[0] = "--env";
+        all[1] = "ZOHAR_LAST_END=" + mLastEnd;
+        return all;
+    }
+
+    private String[] startArguments() {
         final Intent intent = getIntent();
         String[] args = intent.getStringArrayExtra(EXTRA_ARGS);
         if (args == null) {
@@ -79,14 +94,15 @@ public class ZoharActivity extends SDLActivity {
     protected void onCreate(Bundle savedInstanceState) {
         // Before the native libraries load, which is a place to crash of its own.
         CrashWatch.keepJavaCrashes(this);
-        super.onCreate(savedInstanceState);
-        boolean game = false;
-        for (String arg : getArguments()) {
+        for (String arg : startArguments()) {
             if ("--game".equals(arg))
-                game = true;
+                mGame = true;
         }
-        mGame = game;
-        if (game && mLayout != null) {
+        // Before this session is one itself.
+        if (mGame)
+            mLastEnd = CrashWatch.lastGameEnd(this);
+        super.onCreate(savedInstanceState);
+        if (mGame && mLayout != null) {
             mTouchControls = new TouchControls(this, false);
             mLayout.addView(mTouchControls, new ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT,
                     ViewGroup.LayoutParams.MATCH_PARENT));
@@ -216,13 +232,55 @@ public class ZoharActivity extends SDLActivity {
         return 1;
     }
 
+    /** The numbers the choosers for a save to read and for a file to write answer under. */
+    private static final int REQUEST_FILE = 0x5A46, REQUEST_NEW_FILE = 0x5A4E;
+
+    /** Tells the program which file was chosen, as nativeDiscChosen does. False when it no longer waits for one. */
+    private static native boolean nativeFileChosen(String address);
+
+    private void askForFile(Intent intent, int request) {
+        runOnUiThread(() -> {
+            try {
+                startActivityForResult(intent.addCategory(Intent.CATEGORY_OPENABLE), request);
+            } catch (RuntimeException e) {
+                Log.e(TAG, "the file chooser could not be opened: " + e);
+                nativeFileChosen("");
+            }
+        });
+    }
+
+    /** Called by the native code: the system's file chooser, for a file of any kind. */
+    public int chooseFile(String unused) {
+        askForFile(new Intent(Intent.ACTION_OPEN_DOCUMENT).setType("*/*"), REQUEST_FILE);
+        return 1;
+    }
+
+    /** Called by the native code: the system's chooser for the place and the name of a new file. */
+    public int createFile(String name) {
+        // The type of a .zip is known. Any other name keeps its ending only when the type says nothing about it.
+        askForFile(new Intent(Intent.ACTION_CREATE_DOCUMENT)
+                .setType(name.endsWith(".zip") ? "application/zip" : "application/octet-stream")
+                .putExtra(Intent.EXTRA_TITLE, name), REQUEST_NEW_FILE);
+        return 1;
+    }
+
     @Override
     protected void onActivityResult(int requestCode, int resultCode, Intent data) {
+        final Uri uri = resultCode == RESULT_OK && data != null ? data.getData() : null;
+        if (requestCode == REQUEST_FILE || requestCode == REQUEST_NEW_FILE) {
+            final boolean waited = nativeFileChosen(uri != null ? documentAddress(uri) : "");
+            // The system ended the program behind the chooser, which has made the file all the same. An empty file must
+            // not stay there: it would pass for a backup.
+            if (!waited && uri != null && requestCode == REQUEST_NEW_FILE && documentSize(uri.toString()) == 0) {
+                removeDocument(uri.toString());
+                android.widget.Toast.makeText(this, R.string.file_lost, android.widget.Toast.LENGTH_LONG).show();
+            }
+            return;
+        }
         if (requestCode != REQUEST_DISC) {
             super.onActivityResult(requestCode, resultCode, data);
             return;
         }
-        final Uri uri = resultCode == RESULT_OK && data != null ? data.getData() : null;
         if (uri == null) {
             nativeDiscChosen("");
             return;
@@ -233,16 +291,21 @@ public class ZoharActivity extends SDLActivity {
         } catch (RuntimeException e) {
             Log.w(TAG, "the disc can be read until the program is closed only: " + e);
         }
+        nativeDiscChosen(documentAddress(uri));
+    }
+
+    /** The address of a document, "#" and its name. */
+    private String documentAddress(Uri uri) {
         String name = null;
         try (Cursor cursor = getContentResolver().query(uri, new String[] {OpenableColumns.DISPLAY_NAME}, null, null, null)) {
             if (cursor != null && cursor.moveToFirst())
                 name = cursor.getString(0);
         } catch (RuntimeException e) {
-            Log.w(TAG, "the name of the disc is not known: " + e);
+            Log.w(TAG, "the name of the document is not known: " + e);
         }
         if (name == null || name.isEmpty())
             name = uri.getLastPathSegment();
-        nativeDiscChosen(uri + "#" + (name != null ? name.replaceAll("[\\r\\n/]", " ") : ""));
+        return uri + "#" + (name != null ? name.replaceAll("[\\r\\n/]", " ") : "");
     }
 
     /** Called by the native code, on any thread: the number of an open file of a chosen document, or -1. */
@@ -250,8 +313,107 @@ public class ZoharActivity extends SDLActivity {
         try (ParcelFileDescriptor file = getContentResolver().openFileDescriptor(Uri.parse(address), "r")) {
             return file != null ? file.detachFd() : -1;
         } catch (IOException | RuntimeException e) {
-            Log.w(TAG, "the disc cannot be opened: " + e);
+            Log.w(TAG, "the document cannot be opened: " + e);
             return -1;
+        }
+    }
+
+    /** More than the largest file that the program takes in. */
+    private static final long LARGEST_COPY = 256L << 20;
+
+    /**
+     * Called by the native code: copies a chosen document into a file of the program. 1 when all of it is there, 0 when
+     * the document cannot be read, -1 when the file cannot be written. The copies go through the system's own streams
+     * and not through the number of an open file, because only those tell when the other end, a cloud service for
+     * one, has failed.
+     */
+    public int copyFromDocument(String address, String path) {
+        final byte[] part = new byte[1 << 18];
+        try (ParcelFileDescriptor file = getContentResolver().openFileDescriptor(Uri.parse(address), "r")) {
+            if (file == null)
+                return 0;
+            final java.io.InputStream in = new ParcelFileDescriptor.AutoCloseInputStream(file);
+            try (java.io.OutputStream out = new java.io.FileOutputStream(path)) {
+                long all = 0;
+                for (int got; ; ) {
+                    try {
+                        got = in.read(part);
+                    } catch (IOException e) {
+                        Log.w(TAG, "the document cannot be read: " + e);
+                        return 0;
+                    }
+                    if (got < 0)
+                        return 1;
+                    all += got;
+                    if (all > LARGEST_COPY)
+                        return 0;
+                    out.write(part, 0, got);
+                }
+            } catch (IOException e) {
+                Log.w(TAG, "the copy of the document cannot be written: " + e);
+                return -1;
+            }
+        } catch (IOException | RuntimeException e) {
+            Log.w(TAG, "the document cannot be opened: " + e);
+            return 0;
+        }
+    }
+
+    /**
+     * Called by the native code: writes a file of the program into a document, whose old content goes. 1 when the
+     * system has taken all of it.
+     */
+    public int copyToDocument(String path, String address) {
+        ParcelFileDescriptor file = null;
+        try (java.io.InputStream in = new java.io.FileInputStream(path)) {
+            file = getContentResolver().openFileDescriptor(Uri.parse(address), "wt");
+            if (file == null)
+                return 0;
+            final java.io.OutputStream out = new java.io.FileOutputStream(file.getFileDescriptor());
+            final byte[] part = new byte[1 << 18];
+            for (int got; (got = in.read(part)) >= 0; )
+                out.write(part, 0, got);
+            out.flush();
+            try {
+                file.getFileDescriptor().sync();
+            } catch (java.io.SyncFailedException e) {
+                // A pipe to another program has nothing to bring to the storage.
+            }
+            if (file.canDetectErrors())
+                file.checkError();
+            file.close();
+            return 1;
+        } catch (IOException | RuntimeException e) {
+            Log.w(TAG, "the document cannot be written: " + e);
+            if (file != null) {
+                try {
+                    file.closeWithError("the program could not write all of it");
+                } catch (IOException | RuntimeException again) {
+                    Log.w(TAG, "nor closed: " + again);
+                }
+            }
+            return 0;
+        }
+    }
+
+    /** Called by the native code: the size of a document as its owner gives it, or -1 when it does not. */
+    public int documentSize(String address) {
+        try (Cursor cursor = getContentResolver().query(Uri.parse(address), new String[] {OpenableColumns.SIZE}, null, null, null)) {
+            if (cursor != null && cursor.moveToFirst() && !cursor.isNull(0))
+                return (int) Math.min(cursor.getLong(0), Integer.MAX_VALUE);
+        } catch (RuntimeException e) {
+            Log.w(TAG, "the size of the document is not known: " + e);
+        }
+        return -1;
+    }
+
+    /** Called by the native code: deletes a document that the chooser made and that could not be filled. */
+    public int removeDocument(String address) {
+        try {
+            return DocumentsContract.deleteDocument(getContentResolver(), Uri.parse(address)) ? 1 : 0;
+        } catch (IOException | RuntimeException e) {
+            Log.w(TAG, "the empty document stays: " + e);
+            return 0;
         }
     }
 

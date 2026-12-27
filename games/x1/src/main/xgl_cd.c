@@ -329,6 +329,10 @@ void x1_xglClockRead(XglClock *clock) {
     clock->status = 0;
 }
 
+void x1_xglClockForget(void) {
+    ReadClockInterval = 0;
+}
+
 /*
  * Converts a calendar record to the number of seconds elapsed since
  * 2000-01-01 00:00:00.  monthday[12..23] holds the cumulative day offset of

@@ -379,6 +379,7 @@ struct ZrContext {
      * (zr_gpu_second_layers_supported). */
     bool second_layers = false;
     bool has_window = false;
+    bool menus_only = false; /* ZrContextDesc.menus_only */
     int window_width = 0, window_height = 0;
     ZrGpuTexture *targets[2] = {};
     ZrGpuTexture *depth = nullptr;
@@ -1956,6 +1957,8 @@ void ZrContext::set_target_size(int width, int height, int space) {
     /* The depth can be sampled, which changes nothing it draws. */
     ZrGpuTexture *made_depth =
         targets_made ? make(ZR_GPU_FORMAT_DEPTH24_STENCIL8, ZR_GPU_USAGE_TARGET | ZR_GPU_USAGE_SAMPLED) : nullptr;
+    if (output_supported < 0 && menus_only)
+        output_supported = 0; /* a menu has none, and testing them builds three programs of a game's scenes */
     if (output_supported < 0)
         output_supported = zr_gpu_outputs_supported(gpu, kOutputSet)                  ? kOutputSet
                            : zr_gpu_outputs_supported(gpu, 1 << ZR_GPU_OUTPUT_MOTION) ? 1 << ZR_GPU_OUTPUT_MOTION
@@ -2811,7 +2814,7 @@ void ZrContext::execute(ZrFrame *frame) {
     bool pass_depth_ro = false;
     ZrViewDepthMapping soft_mapping = {};
     const bool soft_view_ok =
-        frame->picture_view_valid && depth != nullptr &&
+        zr_gpu_soft_particles(gpu) && frame->picture_view_valid && depth != nullptr &&
         zr_views_depth_mapping(frame->picture_view.clip_matrix, frame->picture_view.screen_scale[2],
                                frame->picture_view.screen_offset[2], &soft_mapping) &&
         soft_mapping.linear;
@@ -2860,6 +2863,9 @@ void ZrContext::execute(ZrFrame *frame) {
                 c.clear_depth = false;
                 c.clear_mask = false;
             }
+            /* There are none to clear. Left on, it kept the frame's first pass from being dropped when nothing is drawn
+             * in it, and each picture began with the whole target loaded and stored for nothing. */
+            c.clear_outputs = false;
             zr_gpu_pass_begin(gpu, pass_color, pass_depth, &c);
             return;
         }
@@ -3785,6 +3791,7 @@ ZrContext *zr_context_create(const ZrContextDesc *desc) {
         return nullptr;
     ZrContext *c = new ZrContext();
     c->gpu = gpu;
+    c->menus_only = desc->menus_only;
     c->has_window = desc->window != nullptr && desc->window->kind != ZP_NATIVE_NONE;
     c->window_width = desc->window_width;
     c->window_height = desc->window_height;
@@ -5583,6 +5590,12 @@ void zr_2d_strip(ZrFrame *f, const Zr2dVertex *vertices, int count) {
     emit(f, ZR_TOPOLOGY_TRIANGLES, first, static_cast<uint32_t>((count - 2) * 3));
 }
 
+bool zr_frame_wants_surface(const ZrFrame *f) {
+    /* The reflections ask in the middle of the frame, for all of it (zr_frame_reflections). */
+    return f && (f->outputs_wanted != 0 || f->picture.reflections || f->picture.materials == ZR_MATERIALS_PBR ||
+                 f->views_level != zr_views::kNone);
+}
+
 bool zr_frame_wants_motion(const ZrFrame *f) {
     return f && (f->outputs_wanted & (1 << ZR_GPU_OUTPUT_MOTION)) != 0;
 }
@@ -6085,7 +6098,7 @@ int warm_context_programs(ZrContext *c, bool reflections, bool glow, bool (*betw
     warm.dither = picture.dither && (scene_dither() || warm.color_format == 0) ? 1 : 0;
     /* The occlusion reads the base color output; the soft particles need no setting. */
     warm.occlude = picture.occlusion && (supported & (1 << ZR_GPU_OUTPUT_BASE_COLOR)) ? 1 : 0;
-    warm.soft_particle = 1;
+    warm.soft_particle = zr_gpu_soft_particles(c->gpu) ? 1 : 0;
     warm.no_depth_first = depth_first_pays() ? 0 : 1;
     /* The reachable output sets of the scene's passes (execute): full scene outputs, with and
      * without reflections, without contact shadows (for scenes/battles with no shadow cascades),
@@ -6208,7 +6221,8 @@ int warm_context_programs(ZrContext *c, bool reflections, bool glow, bool (*betw
             c->contact_state = zr_contact::create();
         if (reflect_active && !c->reflect_state)
             c->reflect_state = zr_reflect::create();
-        if (shadows_dynamic || contact_active || reflect_active)
+        /* Not for the reflections alone, which read no shadow map then: some drivers crash on its programs. */
+        if (shadows_dynamic)
             (void)zr_gpu_shadows_supported(c->gpu);
 
         unsigned warm_threads = 0;

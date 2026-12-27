@@ -259,4 +259,6 @@ const ZGameModule x3_game_module = {
     ZGAME_PICTURE_REFLECTIONS | ZGAME_PICTURE_GLOW,
     &x3_achievements,
     x3_debug_in_cutscene_view,
+    0, /* autosave_behind: nothing is saved on leaving */
+    0, /* play_held: the play time goes on */
 };

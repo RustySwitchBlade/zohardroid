@@ -82,6 +82,8 @@ static_assert(sizeof(kLightingModes) / sizeof(kLightingModes[0]) == ZR_LIGHTING_
 
 /* The session's stage differs from the chosen one (display_vertex_stage_replaced). */
 bool vertex_stage_replaced = false;
+/* The driver crashes on the lighting (display_lighting_refused). */
+bool lighting_refused = false;
 
 /* The rate of NTSC fields: 60000/1001 per second, a period of 1001/60 milliseconds. */
 const int kNtscMillihertz = 59940;
@@ -538,6 +540,7 @@ void apply_lighting(void *user) {
         return;
     const int asked = zcfg_get_int(d->options.lighting);
     const int use = zr_scene_set_lighting(d->render, asked);
+    lighting_refused = zr_gpu_lighting_refused(zr_context_gpu(d->render));
     zlog_write(d->log, ZLOG_INFO, "lighting %s%s%s", zcfg_enum_name(d->options.lighting, use),
                use != asked ? ", in place of " : "", use != asked ? zcfg_enum_name(d->options.lighting, asked) : "");
 }
@@ -555,6 +558,7 @@ void apply_shadows(void *user) {
         zr_scene_set_shadow_softness(d->render, zcfg_get_float(d->options.shadow_softness));
     const int asked = zcfg_get_int(d->options.shadows);
     const int use = zr_scene_set_shadows(d->render, asked);
+    lighting_refused = zr_gpu_lighting_refused(zr_context_gpu(d->render));
     zlog_write(d->log, ZLOG_INFO, "shadows %s%s%s", zcfg_enum_name(d->options.shadows, use),
                use != asked ? ", in place of " : "", use != asked ? zcfg_enum_name(d->options.shadows, asked) : "");
 }
@@ -582,7 +586,9 @@ void apply_picture(void *user) {
     p.bounce_radius = o.bounce_light_radius ? zcfg_get_float(o.bounce_light_radius) : 3.0f;
     p.bounce_scenery = o.bounce_light_scenery && zcfg_get_bool(o.bounce_light_scenery) ? 1 : 0;
     p.tone_mapping = o.tone_mapping ? zcfg_get_int(o.tone_mapping) : ZR_TONE_MAPPING_CLASSIC;
-    p.materials = o.materials ? zcfg_get_int(o.materials) : ZR_MATERIALS_CLASSIC;
+    /* Under per-vertex lighting the settings page greys the materials out, whatever is still chosen there. */
+    p.materials = o.materials && o.lighting && zcfg_get_int(o.lighting) == ZR_LIGHTING_PIXEL ? zcfg_get_int(o.materials)
+                                                                                             : ZR_MATERIALS_CLASSIC;
     p.dof = o.dof ? zcfg_get_int(o.dof) : ZR_DOF_OFF;
     p.lens_flare = o.lens_flare && zcfg_get_bool(o.lens_flare) ? 1 : 0;
     p.fmv_filter = (!d->step && o.fmv_filter) ? zcfg_get_int(o.fmv_filter) : ZR_FMV_FILTER_ORIGINAL;
@@ -829,8 +835,8 @@ DisplayRuntime *display_start(const DisplayOptions &o, ZpWindow *window, ZrConte
               o.bounce_light_strength, o.bounce_light_radius, o.bounce_light_scenery})
             if (option)
                 zcfg_on_change(option, apply_picture, d);
-        for (ZcfgOption *option :
-             {o.reflections, o.reflection_strength, o.tone_mapping, o.materials, o.dof, o.lens_flare, o.fmv_filter})
+        for (ZcfgOption *option : {o.lighting, o.reflections, o.reflection_strength, o.tone_mapping, o.materials, o.dof,
+                                   o.lens_flare, o.fmv_filter})
             if (option)
                 zcfg_on_change(option, apply_picture, d);
         apply_picture(d);
@@ -1016,6 +1022,10 @@ void display_set_resolution(DisplayRuntime *d, int value) {
 
 bool display_vertex_stage_replaced() {
     return vertex_stage_replaced;
+}
+
+bool display_lighting_refused() {
+    return lighting_refused;
 }
 
 void display_cycle_window_mode(DisplayRuntime *d) {

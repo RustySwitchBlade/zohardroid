@@ -336,6 +336,42 @@ int main(int argc, char **argv) {
     zsv_slot_info(s, ZSV_SLOT_AUTOSAVE, &info);
     ZTEST_CHECK_EQ(info.state, ZSV_SLOT_ABSENT);
 
+    /* A slot file goes to another store and back as it is, its sections included. */
+    {
+        const uint8_t note[5] = {1, 2, 3, 4, 5};
+        const ZsvSection section = {ZSV_TAG('N', 'O', 'T', 'E'), note, sizeof(note)};
+        char file[2048], small[4];
+        ZTEST_CHECK_EQ(zsv_slot_file(s, 7, file, sizeof(file)), Z_ERROR_NOT_FOUND);
+        ZTEST_CHECK_EQ(zsv_slot_write_sections(s, 7, a.data(), kSize, &section, 1), Z_OK);
+        ZTEST_CHECK_EQ(zsv_slot_file(s, 7, file, sizeof(file)), Z_OK);
+        ZTEST_CHECK_EQ(zsv_slot_file(s, 7, small, sizeof(small)), Z_ERROR_RANGE);
+        ZTEST_CHECK_EQ(zsv_slot_file(s, 5000, file, sizeof(file)), Z_ERROR_RANGE);
+        uint32_t size = 0;
+        ZTEST_CHECK_EQ(zsv_file_read(s, file, nullptr, 0, &size), Z_ERROR_RANGE);
+        ZTEST_CHECK_EQ(size, kSize);
+        ZTEST_CHECK_EQ(zsv_file_read(s, file, got.data(), kSize, &size), Z_OK);
+        ZTEST_CHECK(got == a);
+        ZTEST_CHECK_EQ(zsv_slot_write(s, ZSV_SLOT_AUTOSAVE, b.data(), kSize), Z_OK);
+        ZTEST_CHECK_EQ(zsv_slot_take_file(s, ZSV_SLOT_AUTOSAVE, file), Z_OK);
+        ZTEST_CHECK_EQ(zsv_slot_read(s, ZSV_SLOT_AUTOSAVE, got.data(), kSize), Z_OK);
+        ZTEST_CHECK(got == a);
+        ZTEST_CHECK_EQ(zsv_slot_section(s, ZSV_SLOT_AUTOSAVE, section.tag, nullptr, 0, &size), Z_OK);
+        ZTEST_CHECK_EQ(size, sizeof(note));
+        ZTEST_CHECK_EQ(zsv_file_read(s, autosave.string().c_str(), got.data(), kSize, &size), Z_OK);
+        /* What was there is the backup, and a bad file changes nothing. */
+        ZTEST_CHECK_EQ(zsv_file_read(s, (autosave.string() + ".bak").c_str(), got.data(), kSize, &size), Z_OK);
+        ZTEST_CHECK(got == b);
+        damage(file);
+        ZTEST_CHECK_EQ(zsv_slot_take_file(s, ZSV_SLOT_AUTOSAVE, file), Z_ERROR_CORRUPT);
+        ZTEST_CHECK_EQ(zsv_slot_take_file(s, ZSV_SLOT_AUTOSAVE, "/no/such/file"), Z_ERROR_IO);
+        ZTEST_CHECK_EQ(zsv_slot_file(s, 7, file, sizeof(file)), Z_ERROR_CORRUPT);
+        ZTEST_CHECK_EQ(zsv_slot_read(s, ZSV_SLOT_AUTOSAVE, got.data(), kSize), Z_OK);
+        ZTEST_CHECK(got == a);
+        ZTEST_CHECK(!std::filesystem::exists(dir / "saves" / "autosave.zsav.tmp"));
+        zsv_slot_delete(s, 7);
+        zsv_slot_delete(s, ZSV_SLOT_AUTOSAVE);
+    }
+
     sections(s, dir / "saves", a, b);
     pictures(s);
     zsv_store_close(s);

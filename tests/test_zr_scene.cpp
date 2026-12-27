@@ -1156,7 +1156,10 @@ void motion_vectors(ZrModel *model, ZrTextureSet *set) {
  * from the card's output on the card (every vertex of its runs, in order). */
 std::vector<ZrGpuSurface> surface_of(const ZrDrawItem &item, const ZrViewParams &view) {
     std::vector<ZrGpuSurface> out;
+    /* They are kept while something reads them. */
+    zr_context_outputs_ask(ctx, 1 << ZR_GPU_OUTPUT_NORMAL);
     ZrFrame *f = begin_frame();
+    zr_context_outputs_release(ctx, 1 << ZR_GPU_OUTPUT_NORMAL);
     zr_scene_begin_view(f, &view);
     zr_scene_draw(f, &item, 1);
     zr_scene_end_view(f);

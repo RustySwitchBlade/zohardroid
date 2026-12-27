@@ -82,6 +82,7 @@ target_sources(zohar PRIVATE
     launcher/path_pick.cpp
     launcher/save_files.cpp
     launcher/saves_pick.cpp
+    launcher/driver_pick.cpp
     launcher/settings_rows.cpp
     launcher/ui_art.cpp
     launcher/ui_glow.cpp
@@ -98,6 +99,11 @@ target_sources(zohar PRIVATE
     settings/program_controls.cpp
     settings/settings_autosave.cpp
     settings/speed_control.cpp
+    settings/driver_package.cpp
+    settings/gpu_driver.cpp
+    settings/small_zip.cpp
+    settings/scratch_file.cpp
+    settings/start_guard.cpp
     settings/texture_dump.cpp
     settings/ui_strings.cpp
     settings/update_options.cpp
@@ -143,7 +149,7 @@ endif()
 zohar_add_windows_resources(zohar
     DESCRIPTION "Project Zohar"
     ICON "${CMAKE_CURRENT_SOURCE_DIR}/package/zohar.ico")
-target_link_libraries(zohar PRIVATE zohar_app_headers zohar_utf8 zohar_app_convert zohar_x1_saves zohar_lang zohar_base zohar_imgui zohar_rmlui zohar_stb zohar_xxhash zohar_update_core zohar_warnings)
+target_link_libraries(zohar PRIVATE zohar_app_headers zohar_utf8 zohar_app_convert zohar_x1_saves zohar_lang zohar_base zohar_imgui zohar_rmlui zohar_stb zohar_xxhash miniz zohar_update_core zohar_warnings)
 
 # The About section of the launcher shows the program's version and, for each third-party
 # component, the version it is pinned at and the license and notice texts the release carries for

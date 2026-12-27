@@ -986,6 +986,7 @@ struct Scene {
     bool debug_stats = false;
     bool collect_records = false;
     bool want_motion = false;
+    bool want_surface = true; /* the draws keep what their vertices say of their surface (zr_frame_wants_surface) */
 };
 
 /* -1 auto (follows zr_gpu_pass_timing_state(): on until pass timing is turned off), 0 off, 1 on. */
@@ -1121,6 +1122,8 @@ Scene *scene_of(ZrFrame *f) {
         zr_views::State *views = zr_frame_views(zr_frame_context(f));
         scene->collect_records = scene->debug_stats || (views && zr_views::level(views) == zr_views::kFrame);
         scene->want_motion = zr_frame_wants_motion(f);
+        scene->want_surface = scene->lighting != ZR_LIGHTING_VERTEX || scene->shadows != ZR_SHADOWS_ORIGINAL ||
+                              zr_frame_wants_surface(f);
         scene->card_context = card;
         scene->sequence = frame_sequence.fetch_add(1) + 1;
         scene->logic = zrt_clock_frame_count();
@@ -6129,9 +6132,10 @@ void draw_item(ZrFrame *f, Scene &scene, const ZrDrawItem &item) {
         if (record)
             record->drawn = 1;
         /* What the extra outputs know of the vertices. The silhouette draws into an auxiliary
-         * target, which has none. */
+         * target, which has none. With the original's picture nothing reads it, and it is a good part of the work on
+         * each vertex. */
         const ZrGpuSurface *surface = nullptr;
-        if (!silhouette) {
+        if (!silhouette && scene.want_surface) {
             scene.surface.resize(count);
             stage_previous(scene, break_up ? zr_history::Previous{} : previous, pose, in, prepare, raw, count, now_xy,
                            scene.xyz.data(), scene.surface.data());
@@ -7876,14 +7880,20 @@ int zr_scene_set_vertex_stage(ZrContext *c, int stage, int compare_native) {
         std::atomic<int> &card = zr_vstage::card_state(vc);
         if (card.load() == 0) {
             zr_context_finish(c);
-            const bool built = zr_vstage::build(vc, zr_vstage::kInteger);
+            ZrGpuInfo info = {};
+            zr_gpu_get_info(zr_context_gpu(c), &info);
+            const char *again = std::getenv("ZOHAR_VERTEX_STAGE_TRY");
+            const bool known_bad = zr_gpu_vertex_stage_known_bad(info.adapter) && !(again && again[0] == '1');
+            const bool built = !known_bad && zr_vstage::build(vc, zr_vstage::kInteger);
             const bool passed = built && card_self_test(c, vc);
             card.store(passed ? 1 : -1);
             if (!passed)
-                zlog_write(log_channel(), ZLOG_WARN,
+                zlog_write(log_channel(), known_bad ? ZLOG_INFO : ZLOG_WARN,
                            "the vertex stage cannot run on this graphics card (%s): it stays on the processor for "
                            "this session",
-                           !built ? "its passes cannot be built" : "its test gave other results");
+                           known_bad ? "it is known to give other results there, or its programs would be compiled at every start"
+                           : !built  ? "its passes cannot be built"
+                                     : "its test gave other results");
         }
         if (card.load() < 0) {
             use = ZR_VERTEX_STAGE_PRECISE;

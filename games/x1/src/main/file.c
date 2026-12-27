@@ -3156,6 +3156,7 @@ void x1_MenuFile(void) {
                     break;
                 }
                 *FileSaveBlock() = *x1_FileSaveData;
+                x1_autosave_game_begins(x1_SaveData);
                 x1_FileVersionCheck((SaveDataHeader *)x1_SaveData);
                 x1_xglSoundEffectNormalID(FILE_SE_LOAD_DONE, 0);
                 x1_FileWork->command = FILE_STATE_LOAD_DONE;
@@ -3170,6 +3171,7 @@ void x1_MenuFile(void) {
                     break;
                 }
                 *FileSaveBlock() = *x1_FileSaveData;
+                x1_autosave_game_begins(x1_SaveData);
                 x1_FileVersionCheck((SaveDataHeader *)x1_SaveData);
                 x1_xglSoundEffectNormalID(FILE_SE_LOAD_DONE, 0);
                 x1_FileWork->command = FILE_STATE_LOAD_DONE;

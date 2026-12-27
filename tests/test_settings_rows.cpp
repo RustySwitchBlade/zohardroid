@@ -264,26 +264,48 @@ int main(int argc, char **argv) {
     ZTEST_CHECK_STR(zcfg_get_string(font.option), "");
     ZTEST_CHECK_STR(settings_row_value(&s, row_of(&s, "ui.font_size")).c_str(), "0");
 
+    /* ---- The graphics driver: there where one can be chosen, and by the name of the one in use ---- */
+    const auto driver_row = [&s]() {
+        for (const SettingsRow &row : settings_rows_list(&s, 1))
+            if (row.link == SETTINGS_LINK_DRIVER)
+                return settings_row_enabled(&s, row) ? row.text : std::string("greyed");
+        return std::string("none");
+    };
+    ZTEST_CHECK_STR(settings_rows_category(1), "graphics");
+    ZTEST_CHECK_STR(driver_row().c_str(), "none");
+    std::string driver;
+    s.driver = [&driver]() { return driver; };
+    ZTEST_CHECK_STR(driver_row().c_str(), "The phone's own");
+    driver = "Turnip";
+    ZTEST_CHECK_STR(driver_row().c_str(), "Turnip");
+    s.driver = nullptr;
+
     /* ---- The page of the saves: a game without data says so, a save that cannot be exported is greyed ---- */
     SettingsSaves ready, empty;
     ready.id = "test";
     ready.label = "Test game";
     ready.ready = ready.readable = true;
-    ready.slots = {{100, "Autosave", "today", false}, {3, "Slot 3", "yesterday", true}};
+    ready.slots = {{ZSV_SLOT_AUTOSAVE, "Autosave", "Damaged", false}, {3, "Slot 3", "yesterday", true}};
     empty.label = "Other game";
     s.saves = [&]() { return std::vector<SettingsSaves>{ready, empty}; };
     SettingsPage page;
     page.kind = SETTINGS_PAGE_SAVES;
     const std::vector<SettingsRow> saves = settings_rows_page(&s, page);
-    ZTEST_CHECK_EQ(saves.size(), 7);
+    ZTEST_CHECK_EQ(saves.size(), 8);
     ZTEST_CHECK(saves[1].link == SETTINGS_LINK_IMPORT && saves[1].game == "test");
-    ZTEST_CHECK(saves[2].link == SETTINGS_LINK_EXPORT_ALL && saves[2].game == "test");
-    ZTEST_CHECK(settings_row_enabled(&s, saves[2]));
-    ZTEST_CHECK(!settings_row_enabled(&s, saves[3]) && settings_row_enabled(&s, saves[4]));
-    ZTEST_CHECK(saves[4].link == SETTINGS_LINK_EXPORT && saves[4].slot == 3);
-    ZTEST_CHECK_STR(settings_row_value(&s, saves[4]).c_str(), "yesterday");
-    ZTEST_CHECK(saves[6].kind == SETTINGS_ROW_TEXT && !settings_row_enabled(&s, saves[6]));
-    ready.slots.pop_back(); /* the automatic save alone: there is nothing for a card */
+    ZTEST_CHECK(saves[2].link == SETTINGS_LINK_BACKUP && saves[2].game == "test");
+    ZTEST_CHECK(saves[3].link == SETTINGS_LINK_EXPORT_ALL && saves[3].game == "test");
+    ZTEST_CHECK(settings_row_enabled(&s, saves[2]) && settings_row_enabled(&s, saves[3]));
+    ZTEST_CHECK(!settings_row_enabled(&s, saves[4]) && settings_row_enabled(&s, saves[5]));
+    ZTEST_CHECK(saves[5].link == SETTINGS_LINK_EXPORT && saves[5].slot == 3);
+    ZTEST_CHECK_STR(settings_row_value(&s, saves[5]).c_str(), "yesterday");
+    ZTEST_CHECK(saves[7].kind == SETTINGS_ROW_TEXT && !settings_row_enabled(&s, saves[7]));
+    /* The automatic save alone: it can be backed up, and there is nothing for a card. */
+    ready.slots = {{ZSV_SLOT_AUTOSAVE, "Autosave", "today", true}};
+    const std::vector<SettingsRow> only = settings_rows_page(&s, page);
+    ZTEST_CHECK(settings_row_enabled(&s, only[2]) && !settings_row_enabled(&s, only[3]));
+    ZTEST_CHECK(settings_row_enabled(&s, only[4]) && only[4].slot == ZSV_SLOT_AUTOSAVE);
+    ready.slots.clear();
     ZTEST_CHECK(!settings_row_enabled(&s, settings_rows_page(&s, page)[2]));
 
     /* ---- The page of the licenses: each component with its version, and its files beside the list ---- */

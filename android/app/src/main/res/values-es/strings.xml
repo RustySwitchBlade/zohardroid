@@ -35,5 +35,6 @@
     <string name="crash_title">Zohardroid se cerró de forma inesperada</string>
     <string name="crash_text">¿Quieres informar del problema? Verás todo antes de que se envíe nada.</string>
     <string name="crash_report">Informar</string>
+    <string name="file_lost">No guardado: Android ha cerrado la aplicación. Inténtalo otra vez.</string>
     <string name="crash_not_now">Ahora no</string>
 </resources>

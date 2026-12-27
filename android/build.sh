@@ -71,7 +71,7 @@ if [ "$skip_native" = 0 ]; then
         # The movie decoding library may have been built since then: only a new configuration finds it.
         cmake "$build" ${cache[@]+"${cache[@]}"}
     fi
-    cmake --build "$build" --target zohar zohar_achievements ${jobs:+-j "$jobs"}
+    cmake --build "$build" --target zohar zohar_achievements zohar_driver zohar_driver_hook ${jobs:+-j "$jobs"}
 fi
 
 # ---- 2. The libraries of the package -------------------------------------------------------------
@@ -83,7 +83,7 @@ sdl="$(find "$build/_deps/sdl3-build" -name libSDL3.so 2>/dev/null | head -n 1)"
 [ -n "$sdl" ] || { echo "The native build left no libSDL3.so below $build/_deps/sdl3-build" >&2; exit 1; }
 rm -f "$libs"/*.so
 cp -f "$main" "$sdl" "$libs/"
-cp -f "$build/app/libzohar-achievements.so" "$libs/"
+cp -f "$build/app/libzohar-achievements.so" "$build/driver/libzohar-driver.so" "$libs/"
 # The movie decoding library (android/build_ffmpeg.sh), when the program was built with it.
 movies="$(sed -n 's/^_ffmpeg_avformat:FILEPATH=//p' "$build/CMakeCache.txt")"
 if [ -f "$movies" ]; then
@@ -99,6 +99,10 @@ rm -rf "$assets"
 mkdir -p "$assets"
 cp -r "$root/app/lang" "$assets/lang"
 cp -r "$root/app/ui" "$assets/ui"
+# The two libraries that stand between the system's Vulkan library and a driver of the player's choice have to be real
+# files in the program's private folder, which its own files are written to (base/render/gpu/zr_vk_driver.cpp).
+mkdir -p "$assets/driver"
+cp -f "$build/driver/libhook_impl.so" "$build/driver/libmain_hook.so" "$assets/driver/"
 if [ -z "$program_dir" ]; then
     program_dir="$(find "$root/out/pc-release" -maxdepth 3 -name 'x1.project.zpk' -printf '%h\n' 2>/dev/null | head -n 1)"
 fi
