@@ -57,6 +57,8 @@ When the work was late, the clock does not try to catch up by shortening the nex
 
 `zrt_clock_wait_field(&late)` lengthens the frame that the last wait ended by one more field, the same way, without counting a new logic frame. It serves games whose frames must end on a field of a given parity. Episode I is an example: its frames start on an even field, so a frame that ends on an odd field after a late frame waits one more.
 
+A phone's screen has no fields, so on Android a whole frame that is late ends at once and the next one starts then (`late_at_once`, `ZOHAR_LATE_AT_ONCE=0` or `1` on any system); `*late` still tells the fields that went by, and `zrt_clock_wait_field` returns at once. A frame that is late by less than half its time moves nothing: the next one is due when it would have been. On the grid a picture of 34 ms lasts 50 or 67 ms.
+
 ### Modes
 
 The clock has four modes, set with `zrt_clock_set_mode`. A change of mode forgets the previous frame's start, because the time base changes.

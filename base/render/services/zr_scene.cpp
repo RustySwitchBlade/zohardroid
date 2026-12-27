@@ -31,6 +31,12 @@
 #include "zohar/zlog.h"
 #include "zohar/zrt.h"
 
+#if defined(__aarch64__)
+#include <arm_neon.h>
+#elif defined(__SSE2__)
+#include <emmintrin.h>
+#endif
+
 #include <algorithm>
 #include <unordered_set>
 #include <array>
@@ -882,6 +888,7 @@ struct Scene {
     std::vector<ZrSceneViewDepth> view_depths; /* zr_scene_last_views */
     /* Work arrays of the vertex stage, kept between runs. */
     std::vector<float> blend;     /* blended shape values, 4 per value */
+    std::vector<float> row_positions; /* the blended positions of a row of strips (draw_row) */
     std::vector<float> positions; /* x, y, z, s after the shape blend and the joints */
     std::vector<float> normals;   /* 3 per vertex after the same */
     std::vector<float> point_normals; /* the same before they are brought to length 1 */
@@ -897,6 +904,9 @@ struct Scene {
     std::vector<uint8_t> clip, skip;
     std::vector<uint16_t> beyond;
     std::vector<uint32_t> triangles; /* corners of the triangles of a strip, 3 per triangle */
+    std::vector<ZrGpuVertex> row_device, row_second, row_check; /* the vertices of a row as the device takes them */
+    std::vector<uint32_t> row_flags, row_flags_check; /* bit 0: outside the clip volume, above it the bits of beyond */
+    std::vector<uint32_t> row_strips; /* where the triangles of each drawn strip of a row begin (draw_row) */
     /* A strip taken apart into its triangles (break_up_run). */
     std::vector<float> break_positions, break_normals, break_tex_t, break_colors;
     std::vector<uint8_t> break_bytes, break_indices;
@@ -2282,8 +2292,8 @@ float alpha_fade(const float *f, const float *p, float c[4]) {
     return f[6] * d;
 }
 
-void stage_colors(const StageInput &in, uint32_t count, const uint8_t *clip, Zr2dVertex *out, uint32_t *highlight_out,
-                  Zr2dVertex *reflection_out) {
+/* The color program of the input. */
+ColorSetup color_setup(const StageInput &in) {
     ColorSetup s;
     s.lights = in.lights ? in.lights : &kNoLights;
     s.lit = in.variant != ZR_VARIANT_VERTEX_COLOR;
@@ -2308,6 +2318,13 @@ void stage_colors(const StageInput &in, uint32_t count, const uint8_t *clip, Zr2
     s.add_rigid = in.family == ZR_FAMILY_ADD;
     s.add_skinned = in.family == ZR_FAMILY_ADD_ENV;
     s.front_programs = s.add_rigid && in.sides == ZR_SIDES_FRONT;
+    return s;
+}
+
+void stage_colors(const StageInput &in, uint32_t count, const uint8_t *clip, Zr2dVertex *out, uint32_t *highlight_out,
+                  Zr2dVertex *reflection_out) {
+    const ColorSetup s = color_setup(in);
+    const bool field = s.lit && s.lights->program == ZR_LIGHT_PROGRAM_FIELD;
     const float *table =
         (in.point_lights || in.hard_step) && !in.normals && in.normal_indices ? normal_table() : nullptr;
     for (uint32_t i = 0; i < count; i++) {
@@ -2376,14 +2393,14 @@ void stage_colors(const StageInput &in, uint32_t count, const uint8_t *clip, Zr2
  * stored normals is what the block's face flag asks for. The program sums the product as
  * (x + z) + y and takes the sign flag of the sum: a product of exactly 0 is not negative and
  * counts as a back face. */
-void stage_face_test(const StageInput &in, uint32_t count, uint8_t *skip) {
+void stage_face_test(const StageInput &in, uint32_t count, uint8_t *skip, uint32_t from = 0) {
     static const float kOrigin[4] = {0, 0, 0, 0};
     const float *camera = in.lights ? in.lights->camera : kOrigin;
     skip[0] = 0;
     if (count > 1)
         skip[1] = 0;
     for (uint32_t i = 2; i < count; i++) {
-        const float *p2 = in.positions + i * 4ull;
+        const float *p2 = in.positions + (from + i) * 4ull;
         float normal[3];
         if (in.skinned || !in.face_normals) {
             const float *p0 = p2 - 8, *p1 = p2 - 4;
@@ -2394,7 +2411,7 @@ void stage_face_test(const StageInput &in, uint32_t count, uint8_t *skip) {
             normal[1] = sign * (a[2] * b[0] - a[0] * b[2]);
             normal[2] = sign * (a[0] * b[1] - a[1] * b[0]);
         } else {
-            std::memcpy(normal, in.face_normals + i * 3ull, sizeof(normal));
+            std::memcpy(normal, in.face_normals + (from + i) * 3ull, sizeof(normal));
         }
         float to_camera[3] = {camera[0] - p2[0], camera[1] - p2[1], camera[2] - p2[2]};
         float product = (normal[0] * to_camera[0] + normal[2] * to_camera[2]) + normal[1] * to_camera[1];
@@ -2404,10 +2421,10 @@ void stage_face_test(const StageInput &in, uint32_t count, uint8_t *skip) {
 }
 
 /* ZrDrawItem.plane_drop: marks in skip the triangles that end at a vertex beyond the planes. */
-void stage_plane_drop(const StageInput &in, uint32_t count, uint8_t *skip) {
+void stage_plane_drop(const StageInput &in, uint32_t count, uint8_t *skip, uint32_t from = 0) {
     const float *f = in.plane_drop, *w = in.world;
     for (uint32_t i = 2; i < count; i++) {
-        const float *p = in.positions + i * 4ull;
+        const float *p = in.positions + (from + i) * 4ull;
         float world[3];
         for (int c = 0; c < 3; c++)
             world[c] = ((p[0] * w[c] + p[1] * w[3 + c]) + p[2] * w[6 + c]) + w[9 + c];
@@ -2420,16 +2437,17 @@ void stage_plane_drop(const StageInput &in, uint32_t count, uint8_t *skip) {
 
 /* ZrDrawItem.facing_drop: marks in skip the triangles that end at a vertex whose normal turns away
  * from the direction or from the centre. */
-void stage_facing_drop(const StageInput &in, uint32_t count, uint8_t *skip) {
+void stage_facing_drop(const StageInput &in, uint32_t count, uint8_t *skip, uint32_t from = 0) {
     const float *f = in.facing_drop;
     const float *table = !in.normals && in.normal_indices ? normal_table() : nullptr;
     for (uint32_t i = 2; i < count; i++) {
-        const float *n = in.normals ? in.normals + i * 3ull
-                         : table && in.normal_indices[i] < kNormalTableSize ? table + in.normal_indices[i] * 3ull
-                                                                             : nullptr;
+        const uint32_t at = from + i;
+        const float *n = in.normals ? in.normals + at * 3ull
+                         : table && in.normal_indices[at] < kNormalTableSize ? table + in.normal_indices[at] * 3ull
+                                                                              : nullptr;
         if (!n)
             continue;
-        const float *p = in.positions + i * 4ull;
+        const float *p = in.positions + at * 4ull;
         const float toward = (n[0] * f[0] + n[1] * f[1]) + n[2] * f[2];
         const float centre = ((f[4] - p[0]) * n[0] + (f[5] - p[1]) * n[1]) + (f[6] - p[2]) * n[2];
         if (toward < 0.0f || centre < 0.0f)
@@ -2455,7 +2473,7 @@ void stage_facing_drop(const StageInput &in, uint32_t count, uint8_t *skip) {
  *       and either all 3 vertices are only horizontally outside the clip volume (beyond bit 1) or
  *       its camera-space geometric normal faces sideways (n_cam.x^2 > n_cam.z^2). */
 void stage_ground_guard(const StageInput &in, uint32_t count, const uint16_t *beyond, uint8_t *skip,
-                        bool keep_sloped = false) {
+                        bool keep_sloped = false, uint32_t from = 0) {
     const float *w = in.world;
     const float *m = in.clip_matrix;
     const float lx2 = (m[0] * m[0] + m[4] * m[4]) + m[8] * m[8];
@@ -2469,7 +2487,7 @@ void stage_ground_guard(const StageInput &in, uint32_t count, const uint16_t *be
             continue;
         if ((all & 2u) && (all & (4u | 8u)))
             continue;
-        const float *p2 = in.positions + i * 4ull;
+        const float *p2 = in.positions + (from + i) * 4ull;
         const float *p0 = p2 - 8, *p1 = p2 - 4;
         const float a[3] = {p1[0] - p0[0], p1[1] - p0[1], p1[2] - p0[2]};
         const float b[3] = {p2[0] - p0[0], p2[1] - p0[1], p2[2] - p0[2]};
@@ -2519,7 +2537,7 @@ void stage_ground_guard(const StageInput &in, uint32_t count, const uint16_t *be
  * strip: a triangle is dropped when one of its three vertices is outside the clip volume, or
  * when the face test marked it. */
 void stage_assemble(const uint8_t *clip, const uint16_t *beyond, const uint8_t *skip, uint32_t count,
-                    std::vector<uint32_t> &triangles, uint32_t &rejected, uint32_t &culled) {
+                    std::vector<uint32_t> &triangles, uint32_t &rejected, uint32_t &culled, uint32_t from = 0) {
     for (uint32_t i = 2; i < count; i++) {
         if ((clip[i] | clip[i - 1] | clip[i - 2]) ||
             (beyond && ((beyond[i] & beyond[i - 1] & beyond[i - 2]) & kFrustumOutMask) != 0)) {
@@ -2530,11 +2548,13 @@ void stage_assemble(const uint8_t *clip, const uint16_t *beyond, const uint8_t *
             culled++;
             continue;
         }
-        triangles.push_back(i - 2);
-        triangles.push_back(i - 1);
-        triangles.push_back(i);
+        triangles.push_back(from + i - 2);
+        triangles.push_back(from + i - 1);
+        triangles.push_back(from + i);
     }
 }
+
+#include "zr_scene_four.inc"
 
 /* ---- The break-up (ZrDrawItem.break_up) ---- */
 
@@ -3340,6 +3360,7 @@ struct RunPrepare {
     const float *bones = nullptr;
     uint32_t bone_count = 0;
     bool mirror = false, raw_point_normals = false;
+    bool fours = false; /* the joints' sums with four_skin */
 };
 
 /* The shape blend, the joints with the mirror, the copy of the normals that the point lights of
@@ -3386,8 +3407,12 @@ uint32_t stage_prepare(Scene &scene, StageInput &in, uint32_t n, const RunPrepar
         /* Blended normals already live in scene.normals, which then has this size. The sum can
          * be written in place: each vertex is read before it is written. */
         scene.normals.resize(n * 3ull);
-        bad_joints += stage_skin(in.positions, in.normals, rp.joint_indices, rp.joint_weights, n, rp.joint_mode,
-                                 rp.bones, rp.bone_count, scene.positions.data(), scene.normals.data());
+        if (rp.fours && four_checks())
+            four_check_skin(in.positions, in.normals, rp.joint_indices, rp.joint_weights, n, rp.joint_mode, rp.bones,
+                            rp.bone_count);
+        bad_joints += (rp.fours ? four_skin : stage_skin)(in.positions, in.normals, rp.joint_indices, rp.joint_weights, n,
+                                                          rp.joint_mode, rp.bones, rp.bone_count, scene.positions.data(),
+                                                          scene.normals.data());
         if (rp.mirror)
             for (uint32_t i = 0; i < n; i++)
                 scene.positions[i * 4ull + 1] = 0.0f - scene.positions[i * 4ull + 1];
@@ -4055,6 +4080,7 @@ struct RunStep {
     uint32_t vertices = 0;   /* their vertices */
     uint32_t untextured = 0; /* the sum of their untextured */
     uint32_t n = 0, local = 0;
+    uint32_t join = 0; /* the strips from this one on whose vertices also lie right after those of the strip before */
 };
 
 /* Whether strip b has the draw of strip a before it and the same record but for its vertices (card_add_run). */
@@ -4068,6 +4094,24 @@ bool run_follows(const PreparedRun &a, const PreparedRun &b, bool two_strips) {
     if (!two_strips && !a.reflect && !a.six_second)
         return true;
     return a.range[2] == b.range[2] && a.range[3] == b.range[3] && same_state_bytes(a.second_state, b.second_state);
+}
+
+/* Whether the vertices of strip b, which follows strip a (run_follows), lie right after those of a in every array and go
+ * through the same stage: the two are then one row of vertices to the stage on the processor. */
+bool run_joins(const PreparedRun &a, const PreparedRun &b) {
+    auto next = [&a](const auto *p, const auto *q, uint32_t lanes) { return p ? q == p + a.n * static_cast<size_t>(lanes) : !q; };
+    auto same = [](const auto &x, const auto &y) { return std::memcmp(&x, &y, sizeof(x)) == 0; };
+    return !a.emboss_vectors && !b.emboss_vectors && !a.third && !b.third && b.local == a.local + a.n &&
+           next(a.positions, b.positions, 4) && next(a.tex_t, b.tex_t, 1) && next(a.normals, b.normals, 3) &&
+           next(a.float_colors, b.float_colors, 4) && next(a.face_normals, b.face_normals, 3) &&
+           next(a.byte_colors, b.byte_colors, 4) && next(a.normal_indices, b.normal_indices, 1) && same(a.map, b.map) &&
+           same(a.reflection_map, b.reflection_map) && a.reflection_color == b.reflection_color &&
+           same(a.multiply_color, b.multiply_color) && same(a.material_color, b.material_color) &&
+           same(a.specular, b.specular) && same(a.specular_color, b.specular_color) && a.squarings == b.squarings &&
+           a.six_program == b.six_program && a.fade_specular == b.fade_specular && same(a.second_scale, b.second_scale) &&
+           same(a.distance_fade, b.distance_fade) && same(a.point, b.point) && a.depth_offset == b.depth_offset &&
+           a.image_index == b.image_index && a.linear == b.linear && a.alpha_reference == b.alpha_reference &&
+           a.reflect_share == b.reflect_share && same(a.levels, b.levels);
 }
 
 /* Texture sets whose uncompressed twin bytes are currently held in RAM and backed by a file system.
@@ -5095,6 +5139,7 @@ void prepare_item(const Scene &scene, const ZrDrawItem &item, PreparedItem &p) {
         step.follow = 1 + next.follow;
         step.vertices = run.n + next.vertices;
         step.untextured = run.untextured + next.untextured;
+        step.join = run_joins(p.runs[r - 1], run) ? 1 + next.join : 0;
     }
     /* The runs take their own values: the item's input keeps those of no run. */
     std::memcpy(in.multiply_color, item.multiply_color, sizeof(in.multiply_color));
@@ -5749,6 +5794,285 @@ void draw_item(ZrFrame *f, Scene &scene, const ZrDrawItem &item) {
         record->textured = 1;
     }
     prewarm_scenery_levels(scene, item, item.texture_set, p.runs);
+    /* What the vertices from local on go through on the processor before the stage. */
+    auto prepare_at = [&](uint32_t local) {
+        RunPrepare prepare;
+        if (blend_colors || blend_shape) {
+            prepare.targets = reinterpret_cast<const float *>(model->section[kSecMorph]) +
+                              (block.first[7] + static_cast<uint64_t>(local) * block.morph_quadwords) * 4ull;
+            prepare.blend_colors = blend_colors;
+            prepare.blend_shape = blend_shape;
+            prepare.shape_weight = shape_weight;
+            prepare.shape_lanes = p.shape_lanes;
+        }
+        if (skinned) {
+            prepare.skinned = true;
+            prepare.joint_indices = model->section[kSecJointIndices] + (block.first[5] + local) * 4ull;
+            prepare.joint_weights =
+                reinterpret_cast<const float *>(model->section[kSecJointWeights]) + (block.first[6] + local) * 4ull;
+            prepare.joint_mode = block.info.joint_mode;
+            prepare.bones = item.bone_matrices;
+            prepare.bone_count = static_cast<uint32_t>(item.bone_count);
+            prepare.mirror = mirror;
+        }
+        prepare.raw_point_normals = p.raw_point_normals;
+        return prepare;
+    };
+
+    /* Strips that lie one after another and share their draw go through the stage as one row of vertices, and are drawn
+     * with one command where that gives the same picture. A model of the original is thousands of strips of a dozen
+     * vertices: on a slow processor, reading each one's set-up and handing it over was most of the time the stage took,
+     * and with a second strip after each first one the card changed its state twice for each. Not where something is
+     * worked out or kept for every strip: the card's stage, the motion and the surface of the extra outputs, the light
+     * at each pixel, the shadows' records, the break-up, the check of the alpha ranges. Returns the strips taken. */
+    static const bool rows_on = zr_phone_way("ZOHAR_STRIP_ROWS"), fours_on = zr_phone_way("ZOHAR_VERTEX_FOURS");
+    const bool rows = rows_on && !card && !break_up && !pixel_lit && !receives && !scene.want_motion &&
+                      (silhouette || !scene.want_surface) && previous.kind != zr_history::kMoved && !alpha_check_on();
+    constexpr uint32_t kRowVertices = 1024; /* what the work arrays hold inside the processor's cache */
+    auto draw_row = [&](size_t r) -> uint32_t {
+        const PreparedRun &pr = p.runs[r];
+        uint32_t strips = 1, count = pr.n, untextured = pr.untextured;
+        for (const uint32_t most = p.steps[r + 1].join; strips <= most; strips++) {
+            const RunStep &s = p.steps[r + strips];
+            if (count + s.n > kRowVertices)
+                break;
+            count += s.n;
+        }
+        if (strips < 2)
+            return 0;
+        untextured *= strips;
+        const uint32_t triangles_in = count - 2 * strips;
+        stats.runs += strips;
+        stats.vertices_in += count;
+        stats.triangles_in += triangles_in;
+        stats.untextured_runs += untextured;
+        if (blend_colors || blend_shape)
+            stats.vertices_blended += count;
+        if (skinned)
+            stats.vertices_skinned += count;
+        if (record) {
+            record->strips += strips;
+            record->vertices += count;
+            record->triangles_in += triangles_in;
+        }
+        const ZrState &state = pr.state;
+        const bool two_strips = variant == ZR_VARIANT_SPECULAR_TWO_STRIPS, own_second = pr.reflect || pr.six_second;
+        const bool second_strip = two_strips || own_second;
+        run_input(pr);
+        RunPrepare prepare = prepare_at(pr.local);
+        /* The targets of the shape blend lie strip by strip, the positions of a strip before its normals, and a value
+         * past the end of its strip is 0: each strip is blended by itself, into one row. */
+        if (blend_colors) {
+            scene.colors.resize(count * 4ull);
+            for (uint32_t k = 0, from = 0; k < strips; k++) {
+                const RunStep &s = p.steps[r + k];
+                float *colors = scene.colors.data() + from * 4ull;
+                for (uint32_t i = 0; i < s.n; i++)
+                    vertex_color(in, from + i, colors + i * 4ull);
+                stage_shape_blend(prepare_at(s.local).targets, s.n, shape_weight, p.shape_lanes, colors);
+                from += s.n;
+            }
+            in.float_colors = scene.colors.data();
+        } else if (blend_shape) {
+            scene.row_positions.resize(count * 4ull);
+            scene.tex_t.resize(count);
+            scene.normals.resize(count * 3ull);
+            for (uint32_t k = 0, from = 0; k < strips; k++) {
+                const RunStep &s = p.steps[r + k];
+                const uint32_t n = s.n;
+                scene.blend.resize(n * 8ull);
+                float *blend = scene.blend.data();
+                std::memcpy(blend, in.positions + from * 4ull, n * 4ull * sizeof(float));
+                for (uint32_t i = 0; i < n; i++) {
+                    float *normal = blend + (n + i) * 4ull;
+                    if (in.normals)
+                        std::memcpy(normal, in.normals + (from + i) * 3ull, 3 * sizeof(float));
+                    else
+                        normal[0] = normal[1] = normal[2] = 0.0f;
+                    normal[3] = in.tex_t[from + i];
+                }
+                stage_shape_blend(prepare_at(s.local).targets, n * 2, shape_weight, p.shape_lanes, blend);
+                std::memcpy(scene.row_positions.data() + from * 4ull, blend, n * 4ull * sizeof(float));
+                for (uint32_t i = 0; i < n; i++) {
+                    const float *normal = blend + (n + i) * 4ull;
+                    std::memcpy(scene.normals.data() + (from + i) * 3ull, normal, 3 * sizeof(float));
+                    scene.tex_t[from + i] = normal[3];
+                }
+                from += n;
+            }
+            in.positions = scene.row_positions.data();
+            in.tex_t = scene.tex_t.data();
+            if (in.normals)
+                in.normals = scene.normals.data();
+        }
+        prepare.blend_colors = prepare.blend_shape = false;
+        prepare.fours = fours_on;
+        bad_joints += stage_prepare(scene, in, count, prepare);
+        in.pixel_light = false;
+        auto room = [count](auto &array, size_t lanes = 1) {
+            if (array.size() < count * lanes)
+                array.resize(count * lanes);
+        };
+        room(scene.row_device);
+        room(scene.row_flags);
+        room(scene.skip);
+        room(scene.beyond);
+        room(scene.triangles, 3);
+        if (second_strip)
+            room(scene.row_second);
+        if (two_strips)
+            room(scene.highlight);
+        ZrGpuVertex *device = scene.row_device.data(), *second = scene.row_second.data();
+        uint32_t *flags = scene.row_flags.data(), *highlight = two_strips ? scene.highlight.data() : nullptr;
+        /* The reference: the stage of a strip on the whole row, then what the frame makes of its vertices. */
+        auto by_one = [&](ZrGpuVertex *vertices, uint32_t *out_flags, uint32_t *out_highlight) {
+            room(scene.strip);
+            room(scene.clip);
+            room(scene.xyz, 3);
+            if (own_second)
+                room(scene.second);
+            stage_positions(in, count, scene.strip.data(), scene.clip.data(), nullptr, scene.beyond.data(), scene.xyz.data(),
+                            zr_frame_unsnapped(f));
+            stage_colors(in, count, scene.clip.data(), scene.strip.data(), out_highlight,
+                         own_second ? scene.second.data() : nullptr);
+            for (uint32_t i = 0; i < count; i++) {
+                zr_frame_convert(&scene.strip[i], &vertices[i]);
+                std::memcpy(&vertices[i].x, &scene.xyz[i * 3ull], 12);
+                out_flags[i] = scene.clip[i] | static_cast<uint32_t>(scene.beyond[i]) << 1;
+            }
+            if (own_second)
+                for (uint32_t i = 0; i < count; i++) {
+                    zr_frame_convert(&scene.second[i], &second[i]);
+                    std::memcpy(&second[i].x, &scene.xyz[i * 3ull], 12);
+                }
+        };
+        const ColorSetup program = color_setup(in);
+        const int kind = fours_on && !own_second && count >= 4 && four_fits(in) && !zr_frame_unsnapped(f)
+                             ? four_kind(in, program, count)
+                             : kFourNone;
+        if (kind != kFourNone) {
+            four_positions(in, count, device, flags);
+            four_colors(kind, in, program, count, flags, device, highlight);
+            stats.vertices_by_four += count;
+            if (four_checks())
+                four_check(count, kind, device, flags, highlight, by_one, scene.row_check, scene.row_flags_check);
+        } else {
+            by_one(device, flags, highlight);
+        }
+        /* The tests of the triangles, strip by strip: a strip's sides follow from the place of a triangle in it. */
+        uint8_t *skip = scene.skip.data();
+        uint32_t any = 0;
+        if (!pr.keep_beyond)
+            for (uint32_t i = 0; i < count; i++)
+                any |= flags[i];
+        const bool guard = (any & 2u) != 0;
+        if (guard)
+            for (uint32_t i = 0; i < count; i++)
+                scene.beyond[i] = static_cast<uint16_t>(flags[i] >> 1);
+        const bool skips = sides != ZR_SIDES_BOTH || in.plane_drop || in.facing_drop || guard;
+        if (skips && sides == ZR_SIDES_BOTH)
+            std::memset(skip, 0, count);
+        uint32_t rejected = 0, culled = 0, drawn = 0;
+        uint32_t *const corners = scene.triangles.data(), *end_of = corners;
+        scene.row_strips.clear();
+        for (uint32_t k = 0, from = 0; k < strips; k++) {
+            const uint32_t n = p.steps[r + k].n;
+            if (sides != ZR_SIDES_BOTH)
+                stage_face_test(in, n, skip + from, from);
+            if (in.plane_drop)
+                stage_plane_drop(in, n, skip + from, from);
+            if (in.facing_drop)
+                stage_facing_drop(in, n, skip + from, from);
+            if (guard)
+                stage_ground_guard(in, n, scene.beyond.data() + from, skip + from, pr.keep_sloped, from);
+            uint32_t *const before = end_of;
+            end_of = four_assemble(flags + from, skips ? skip + from : nullptr, n, from, end_of, rejected, culled);
+            if (end_of != before) {
+                drawn++;
+                scene.row_strips.push_back(static_cast<uint32_t>(before - corners));
+            }
+            from += n;
+        }
+        const size_t corner_count = static_cast<size_t>(end_of - corners);
+        stats.triangles_rejected += rejected;
+        stats.triangles_culled += culled;
+        stats.triangles_out += triangles_in - rejected - culled;
+        if (record)
+            record->triangles_out += triangles_in - rejected - culled;
+        if (!drawn)
+            return strips;
+        if (record)
+            record->drawn = 1;
+        int first_low = 255, first_high = 0, alpha_low = 255, alpha_high = 0;
+        if (second_strip) {
+            if (!own_second)
+                for (uint32_t i = 0; i < count; i++) {
+                    second[i] = device[i];
+                    std::memcpy(&second[i].r, &highlight[i], 4);
+                }
+            for (uint32_t i = 0; i < count; i++) {
+                if (flags[i] & 1u)
+                    continue;
+                first_low = std::min<int>(first_low, device[i].a);
+                first_high = std::max<int>(first_high, device[i].a);
+                alpha_low = std::min<int>(alpha_low, second[i].a);
+                alpha_high = std::max<int>(alpha_high, second[i].a);
+            }
+        }
+        /* One command for all where the order of the strips stays: each triangle is one draw of the state. With a second
+         * strip that is a draw of its own, all first strips come before all second ones: the same picture where the first
+         * strips cover what is behind them and write their depth, which the second ones are tested against. */
+        const bool one_draw = (state.alpha_test == ZR_ATEST_ALWAYS || state.alpha_fail == ZR_AFAIL_KEEP) &&
+                              state.mask_write != ZR_MASK_FROM_ALPHA;
+        const ZrState &over = pr.second_state;
+        const bool covers = state.alpha_test == ZR_ATEST_ALWAYS && state.depth_write && state.depth_test == ZR_DEPTH_GEQUAL &&
+                            state.mask_test == ZR_MASKTEST_NONE && (state.color_mask & ZR_WRITE_RGB) == ZR_WRITE_RGB &&
+                            (state.blend == ZR_BLEND_NONE || zr_frame_scene_opaque(&state, first_low, first_high));
+        /* A second strip without an alpha test draws every pixel that its first one drew, so that the nearest strip has the
+         * last word on the color, the alpha and the mask in either order. One with a test may leave a pixel of the
+         * strip before with what a strip behind it wrote there: only the color may be written then. */
+        const bool lies_over = !over.depth_write && over.depth_test == ZR_DEPTH_GEQUAL && over.mask_test == ZR_MASKTEST_NONE &&
+                               (over.alpha_test == ZR_ATEST_ALWAYS ||
+                                (over.alpha_fail == ZR_AFAIL_KEEP && over.mask_write == ZR_MASK_KEEP &&
+                                 (!(over.color_mask & ZR_WRITE_A) || (state.color_mask & ZR_WRITE_A))));
+        const bool together = one_draw && (!second_strip || (covers && lies_over));
+        const ZrGpuTextureLevels levels = levels_for_run(scene, item, item.texture_set, pr);
+        const uint32_t parts = together ? 1 : drawn;
+        stats.rows++;
+        stats.rows_apart += together ? 0 : 1;
+        for (uint32_t k = 0; k < parts; k++) {
+            const size_t begin = together ? 0 : scene.row_strips[k];
+            const size_t end = together || k + 1 == drawn ? corner_count : scene.row_strips[k + 1];
+            zr_frame_scene_state(f, &state);
+            zr_frame_scene_surface_outputs(f, surface_outputs);
+            zr_frame_scene_reflect(f, pr.reflect_share);
+            zr_frame_scene_contact(f, 0);
+            zr_frame_scene_texture_levels(f, &levels);
+            bool layered = false;
+            if (second_strip)
+                layered = zr_frame_scene_second(f, &over, 0, alpha_low, alpha_high, first_low, first_high);
+            zr_frame_scene_row(f, device, corners + begin, static_cast<uint32_t>(end - begin), layered ? second : nullptr);
+            zr_frame_scene_texture_levels(f, nullptr);
+            zr_frame_scene_second(f, nullptr, 0);
+            zr_frame_scene_surface_outputs(f, false);
+            zr_frame_scene_reflect(f, 0);
+            zr_frame_scene_lighting_number(f, 0);
+            const uint32_t draws = together ? drawn : 1;
+            stats.draws += draws;
+            if (second_strip) {
+                if (layered) {
+                    stats.second_layers += draws;
+                } else {
+                    zr_frame_scene_state(f, &over);
+                    zr_frame_scene_row(f, second, corners + begin, static_cast<uint32_t>(end - begin), nullptr);
+                    stats.draws += draws;
+                }
+                (pr.reflect ? stats.reflection_strips : stats.highlight_strips) += draws;
+            }
+        }
+        return strips;
+    };
+
     /* The card run whose draw is the frame's last command, with its second strip as a layer of it
      * or none: a run after it with the same draw continues that command (zr_frame_card_continue). */
     const PreparedRun *continued = nullptr;
@@ -5804,6 +6128,12 @@ void draw_item(ZrFrame *f, Scene &scene, const ZrDrawItem &item) {
         }
         if (pr.none)
             continue;
+        if (rows && r + 1 < p.runs.size() && p.steps[r + 1].join) {
+            if (const uint32_t taken = draw_row(r)) {
+                r += taken - 1;
+                continue;
+            }
+        }
         stats.runs++;
         stats.vertices_in += n;
         if (record) {
@@ -5839,29 +6169,7 @@ void draw_item(ZrFrame *f, Scene &scene, const ZrDrawItem &item) {
             stats.vertices_skinned += n;
         /* What the run's vertices go through on the processor: for its stage there and the check of
          * the card's alpha ranges. */
-        auto run_prepare = [&]() {
-            RunPrepare prepare;
-            if (blend_colors || blend_shape) {
-                prepare.targets = reinterpret_cast<const float *>(model->section[kSecMorph]) +
-                                  (block.first[7] + static_cast<uint64_t>(local) * block.morph_quadwords) * 4ull;
-                prepare.blend_colors = blend_colors;
-                prepare.blend_shape = blend_shape;
-                prepare.shape_weight = shape_weight;
-                prepare.shape_lanes = p.shape_lanes;
-            }
-            if (skinned) {
-                prepare.skinned = true;
-                prepare.joint_indices = model->section[kSecJointIndices] + (block.first[5] + local) * 4ull;
-                prepare.joint_weights =
-                    reinterpret_cast<const float *>(model->section[kSecJointWeights]) + (block.first[6] + local) * 4ull;
-                prepare.joint_mode = block.info.joint_mode;
-                prepare.bones = item.bone_matrices;
-                prepare.bone_count = static_cast<uint32_t>(item.bone_count);
-                prepare.mirror = mirror;
-            }
-            prepare.raw_point_normals = p.raw_point_normals;
-            return prepare;
-        };
+        auto run_prepare = [&]() { return prepare_at(local); };
 
         /* A run on the card: its record, and a draw of its part of the card's output with the
          * run's state, then the same for its second strip. The card decides which triangles are

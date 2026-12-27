@@ -101,6 +101,7 @@ struct SettingsRow {
 struct SettingsSaves {
     std::string id, label;
     bool ready = false, readable = false;
+    bool card_out = false; /* the data are on a memory card that is not in the phone */
     std::vector<SaveFilesSlot> slots;
 };
 

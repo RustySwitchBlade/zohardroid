@@ -25,6 +25,12 @@ What this fork adds to the original:
 - *Steady 60 fps*, a setting that is off by default. It runs the game at 60 fps and, at higher resolutions such as 1080p, lowers the resolution when your phone can't keep up.
 - *Report a problem*, which fills in a bug report with your phone's details and lets you read it before anything is sent
 
+New in 0.4.3-android12:
+
+- Much faster on slow phones. On an Umidigi A3S (2 GB of memory), most scenes and battles of Episode I that I tried now run at about 30 pictures a second, the game's own speed. The ones I measured before this version had 8 to 14. The heaviest places I found are still below that: 16 to 23, up from 4 to 10. The picture is the same but for a few pixels. If something looks wrong or the game crashes, you can turn it off: **Settings > Graphics > Faster drawing**.
+- The converted game can go on an SD card: **Game data > Change location**. The card has to be formatted as exFAT. Your saves always stay in the phone's own storage. Tried on an emulator with a virtual card, not with a real one yet.
+- Converting is quicker on slow phones: the part that prepares the graphics takes about 30 % less time on the Umidigi A3S.
+
 New in 0.4.3-android11:
 
 - The game's memory grows more slowly. On the Pixel 8 Pro it grew from 1.1 to 2.5 GB in half an hour before, and now from 1.0 to 1.6 GB in a quarter of an hour. In a very long session Android could still close the app.
@@ -65,7 +71,7 @@ Achievements and the version check need the internet. Some phones let you decide
 ## What you need
 
 - An arm64 phone or handheld with Android 10 or newer and Vulkan 1.1
-- About 9 GB of free space for Episode I, and room for your disc image until it's converted. It should also work from a USB drive that you plug into the phone, but nobody has tried that yet.
+- About 9 GB of free space for Episode I, in the phone or on an SD card (exFAT), and room for your disc image until it's converted. It should also work from a USB drive that you plug into the phone, but nobody has tried that yet.
 - A disc image (`.iso`, `.chd`, `.cso` or `.zso`) that you made from your own disc: the North American or Japanese release. European (PAL) discs, *Episode I Reloaded* and Japanese budget reissues don't work. It can also be a `.7z` or `.zip` with the `.iso` in it: the app unpacks it while it converts, without a second copy of it on the phone. Anything else, such as a `.rar`, has to be unpacked first.
 
 ## Installing

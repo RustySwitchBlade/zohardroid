@@ -1798,6 +1798,7 @@ int app_run_session(const AppArgs &args) {
 
     ZpWindowDesc desc = {};
     desc.title = kProgramName;
+    display_faster_drawing(display_options);
     display_window_desc(display_options, &desc);
     desc.hidden = args.hidden;
     s.window = zp_window_create(&desc);

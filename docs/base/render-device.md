@@ -38,7 +38,7 @@ A `ZrGpuPipelineDesc` describes everything that is fixed in a pipeline of the gr
 | --- | --- |
 | `blend_enable`, `blend_a` to `blend_d` | The blend equation `(A - B) * C + D`. A, B and D are the source colour, the destination colour or zero. C is the source alpha, the destination alpha, the fixed share FIX, or `ZR_SEL_ONE` |
 | `depth_test`, `depth_write` | Always, greater or equal, greater, never |
-| `mask_test`, `mask_write` | The mask bit, kept in the stencil buffer: test where set or where clear, set or clear on drawn pixels |
+| `mask_test`, `mask_write` | The mask bit, kept in the stencil buffer: test where set or where clear, set or clear on drawn pixels. A second bit beside it marks what `ZR_MASK_TEST_ONCE` drew: that test passes where the mask is set and the mark is not, so that several draws together touch a pixel once, and `ZR_MASK_WRITE_FRESH` sets the mask and clears the mark |
 | `color_mask` | Colour and alpha written separately (red, green and blue always together, as on the console) |
 | `topology` | Triangles, lines or points |
 | `has_depth` | The pass has a depth and mask attachment |

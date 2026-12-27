@@ -753,6 +753,10 @@ typedef struct ZrSceneStats {
      * blocks the caller kept that the test leaves out, those it tested itself and the others. */
     uint32_t cull_kept_by_test[ZR_CULL_REASON_COUNT];
     uint32_t cull_left_by_test_tested, cull_left_by_test_untested;
+    /* Strips that went through the processor's stage together (ZOHAR_STRIP_ROWS): the rows, and those
+     * of them whose strips were drawn one by one all the same. */
+    uint32_t rows, rows_apart;
+    uint32_t vertices_by_four; /* of their vertices, those computed four at a time (ZOHAR_VERTEX_FOURS) */
 } ZrSceneStats;
 
 /* Starts a view. The parameters are copied. One view is open at a time per frame. */

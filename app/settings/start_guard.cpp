@@ -92,6 +92,9 @@ StartGuard *start_guard_begin(ZcfgRegistry *settings, const std::string &setting
         ZcfgOption *stage = zcfg_find(settings, "video.vertex_stage");
         if ((crashes > kCrashes || g->replaced.empty()) && stage && zcfg_get_int(stage) != ZR_VERTEX_STAGE_PRECISE)
             replace(g, stage, ZR_VERTEX_STAGE_PRECISE, log);
+        /* On by default on a phone, and new to its graphics driver: off is what the versions before did. */
+        if (ZcfgOption *faster = zcfg_find(settings, "video.faster_drawing"); faster && zcfg_get_bool(faster))
+            replace(g, faster, 0, log);
     }
     ztrial_begin(g->notes, kStep);
     return g;

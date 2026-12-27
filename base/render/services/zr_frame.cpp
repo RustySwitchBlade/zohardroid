@@ -689,10 +689,12 @@ void expand_state(const ZrState &s, int topology, std::vector<Variant> &out) {
     base.desc.depth_write = s.depth_write;
     base.desc.mask_test = s.mask_test == ZR_MASKTEST_WHERE_SET     ? ZR_MASK_TEST_SET
                           : s.mask_test == ZR_MASKTEST_WHERE_CLEAR ? ZR_MASK_TEST_CLEAR
+                          : s.mask_test == ZR_MASKTEST_ONCE        ? ZR_MASK_TEST_ONCE
                                                                    : ZR_MASK_TEST_OFF;
-    base.desc.mask_write = s.mask_write == ZR_MASK_SET     ? ZR_MASK_WRITE_SET
-                           : s.mask_write == ZR_MASK_CLEAR ? ZR_MASK_WRITE_CLEAR
-                                                           : ZR_MASK_WRITE_KEEP;
+    base.desc.mask_write = s.mask_write == ZR_MASK_SET         ? ZR_MASK_WRITE_SET
+                           : s.mask_write == ZR_MASK_CLEAR     ? ZR_MASK_WRITE_CLEAR
+                           : s.mask_write == ZR_MASK_SET_FRESH ? ZR_MASK_WRITE_FRESH
+                                                               : ZR_MASK_WRITE_KEEP;
     base.desc.color_mask = static_cast<uint8_t>(((s.color_mask & ZR_WRITE_RGB) ? ZR_COLOR_MASK_RGB : 0) |
                                                 ((s.color_mask & ZR_WRITE_A) ? ZR_COLOR_MASK_ALPHA : 0));
     base.desc.topology = static_cast<uint8_t>(topology);
@@ -5445,6 +5447,10 @@ bool second_fits(const ZrState &first, const ZrState &second, int first_low, int
 
 } // namespace
 
+bool zr_frame_scene_opaque(const ZrState *state, int alpha_low, int alpha_high) {
+    return first_normal_is_opaque(*state, alpha_low, alpha_high);
+}
+
 bool zr_frame_blend_above_one(const ZrFrame *f, const ZrState *state, int alpha_low, int alpha_high) {
     (void)f;
     (void)alpha_low;
@@ -5572,6 +5578,45 @@ bool zr_frame_card_continue(ZrFrame *f, uint32_t first_index, uint32_t count) {
         return false;
     last.count += count;
     return true;
+}
+
+void zr_frame_scene_row(ZrFrame *f, const ZrGpuVertex *vertices, const uint32_t *indices, uint32_t index_count,
+                        const ZrGpuVertex *second) {
+    if (index_count < 3)
+        return;
+    /* The corners of a row rise from the first triangle's first to the last one's last. */
+    const uint32_t low = indices[0], count = indices[index_count - 1] - low + 1;
+    const uint32_t first_vertex = static_cast<uint32_t>(f->vertices.size());
+    f->vertices.insert(f->vertices.end(), vertices + low, vertices + low + count);
+    f->emit_surface = false;
+    if (second && f->second_on) {
+        f->seconds.resize(f->vertices.size());
+        std::memcpy(f->seconds.data() + first_vertex, second + low, sizeof(ZrGpuVertex) * count);
+        std::pair<uint32_t, uint32_t> *last = f->second_ranges.empty() ? nullptr : &f->second_ranges.back();
+        if (last && last->first + last->second == first_vertex)
+            last->second += count;
+        else
+            f->second_ranges.emplace_back(first_vertex, count);
+    }
+    /* As in indexed_draw. */
+    if ((f->jitter_space[0] != 0.0f || f->jitter_space[1] != 0.0f) && f->scene_family != ZR_FAMILY_TEX_ENV) {
+        ZrGpuVertex *v = f->vertices.data() + first_vertex;
+        for (uint32_t i = 0; i < count; i++) {
+            if (v[i].q != 0.0f) {
+                v[i].x += f->jitter_space[0];
+                v[i].y += f->jitter_space[1];
+            }
+        }
+    }
+    const size_t first = f->indices.size();
+    f->indices.resize(first + index_count);
+    uint32_t *out = f->indices.data() + first;
+    const uint32_t shift = first_vertex - low;
+    for (uint32_t i = 0; i < index_count; i++)
+        out[i] = indices[i] + shift;
+    f->emit_scene = true;
+    emit(f, ZR_TOPOLOGY_TRIANGLES, static_cast<uint32_t>(first), index_count, true, first_vertex, count);
+    f->emit_scene = false;
 }
 
 void zr_frame_convert(const Zr2dVertex *v, ZrGpuVertex *out) {
@@ -5718,6 +5763,11 @@ void zr_target_capture_area(ZrFrame *f, int slot, float x0, float y0, float x1, 
     const float left = static_cast<float>(zr_frame_picture_extend(f));
     const float area[4] = {x0 + left, y0, x1 + left, y1};
     target_capture(f, slot, true, area);
+}
+
+int zr_mask_marks(void) {
+    static const bool wanted = zr_phone_way("ZOHAR_SHADOW_MARKS");
+    return wanted ? 1 : 0;
 }
 
 void zr_target_capture(ZrFrame *f, int slot) {

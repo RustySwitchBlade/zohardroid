@@ -62,6 +62,7 @@ const char *const kDisplay[] = {"#settings.section.window",
                                 nullptr};
 const char *const kGraphics[] = {"#settings.section.quality",
                                  "video.steady_60",
+                                 "video.faster_drawing",
                                  "video.resolution",
                                  "video.antialiasing",
                                  "video.antialiasing_level",
@@ -599,7 +600,9 @@ void add_saves(SettingsRows *s, std::vector<SettingsRow> *rows) {
     for (const SettingsSaves &game : s->saves()) {
         rows->push_back(named_row(SETTINGS_ROW_HEAD, game.label));
         if (!game.ready || !game.readable) {
-            const char *why = game.ready ? "launcher.saves.no_folder" : "launcher.saves.need_data";
+            const char *why = game.ready      ? "launcher.saves.no_folder"
+                              : game.card_out ? "launcher.saves.card_out"
+                                              : "launcher.saves.need_data";
             rows->push_back(named_row(SETTINGS_ROW_TEXT, why));
             continue;
         }

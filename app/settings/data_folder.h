@@ -25,6 +25,25 @@ bool data_folder_same(const std::string &a, const std::string &b);
 /* Whether the program's own folder can be written to (false for read-only installs like /usr/bin). */
 bool data_folder_program_writable();
 
+/* A memory card of a phone as a place for converted data. */
+struct DataCard {
+    std::string root;   /* the application's own folder on it, without a trailing separator */
+    std::string name;   /* what the system calls it, may be empty */
+    bool large = true;  /* holds files over 4 GB, which a card formatted as FAT32 does not */
+};
+/* The cards in the phone now (asked for again after a second at the earliest). Empty on the other systems, but for tests:
+ * ZOHAR_TEST_CARDS holds lines as zp_storage_cards gives them. */
+std::vector<DataCard> data_folder_cards();
+/* The data folder for a game on a card: <root>/data/<id>. */
+std::string data_folder_on_card(const DataCard &card, const char *game_id);
+/* Whether the folder lies on a memory card that is not in the phone. */
+bool data_folder_card_missing(const std::string &folder);
+/* Whether the file system of a folder below /storage is one that cannot hold files over 4 GB, by the table of mounts that
+ * the system shows (text as in /proc/mounts). */
+bool data_folder_mount_is_fat32(const std::string &mounts, const std::string &folder);
+/* Whether a file in a folder on a memory card has stopped at 4 GB, for a card whose kind the system did not show. */
+bool data_folder_hit_fat32(const std::string &folder);
+
 /* Whether portable.txt currently exists beside the program executable. */
 bool portable_mode_marker_exists();
 

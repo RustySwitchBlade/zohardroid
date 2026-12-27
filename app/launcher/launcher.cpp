@@ -532,7 +532,9 @@ void convert_thread(Launcher *l, const ZGameModule *game, std::string disc_path,
             args = {disc_name(disc)};
             break;
         case ConvertOutcome::Stopped: outcome = "launcher.convert.stopped"; break;
-        case ConvertOutcome::Failed: outcome = "launcher.convert.failed"; break;
+        case ConvertOutcome::Failed:
+            outcome = data_folder_hit_fat32(folder_of(game)) ? "launcher.convert.card_fat32" : "launcher.convert.failed";
+            break;
         case ConvertOutcome::NotVerified: outcome = "launcher.convert.not_verified"; break;
         case ConvertOutcome::RenderStopped: outcome = "launcher.convert.render_stopped"; break;
         case ConvertOutcome::RenderFailed: outcome = "launcher.convert.render_failed"; break;
@@ -690,6 +692,7 @@ std::vector<SettingsSaves> saves_list(Launcher *l) {
         saves.label = game->label;
         std::string program;
         saves.ready = saves_program(l, game, &program);
+        saves.card_out = !saves.ready && data_folder_card_missing(game_folder(l, game));
         saves.readable = saves.ready && save_files_list(game->save_transfer, program, &saves.slots);
         list.push_back(std::move(saves));
     }
@@ -1455,6 +1458,8 @@ enum SetupButton {
     SETUP_BUTTON_DEST_CUSTOM,
     SETUP_BUTTON_DEST_DEFAULT,
     SETUP_BUTTON_DEST_BACK,
+    SETUP_BUTTON_DEST_CARD, /* and the numbers after it: one for each memory card */
+    SETUP_BUTTON_DEST_CARD_LAST = SETUP_BUTTON_DEST_CARD + 7,
     SETUP_BUTTON_CONVERT,
     SETUP_BUTTON_GRAPHICS,
     SETUP_BUTTON_PLAY,
@@ -1636,9 +1641,11 @@ void setup_delete(Launcher *l) {
     s.view = SETUP_VIEW_DATA;
     if (l->conversion.running.load() || l->play_requested || setup_playing(l, s.game))
         return;
+    const std::string folder = game_folder(l, game);
+    if (data_folder_card_missing(folder))
+        return; /* taken out while the question was open: nothing was deleted, and the dialog says that it is gone */
     std::string failed;
     art_stop(l);
-    const std::string folder = game_folder(l, game);
     art_remove(folder);
     const bool removed = game_files_remove(game, folder, failed);
     read_data_state(l, true);
@@ -1943,6 +1950,27 @@ HomeDialog conversion_dialog(Launcher *l) {
     return d;
 }
 
+/* The system calls a card "SanDisk SD card", or by the name that was given to it when it was formatted. */
+std::string card_name(const DataCard &card) {
+    if (card.name.empty())
+        return ui_text("launcher.setup.dest_card");
+    return card.name.find("SD") != std::string::npos ? card.name
+                                                     : ui_format("launcher.setup.dest_card_named", {card.name});
+}
+
+/* A game's data folder as the dialogs show it: on a phone, whose folders have long names that say nothing to a player, the
+ * card's name or the phone's own storage. */
+std::string dest_name(const std::string &folder) {
+    for (const DataCard &card : data_folder_cards())
+        if (folder.compare(0, card.root.size() + 1, card.root + "/") == 0)
+            return card_name(card);
+#if defined(__ANDROID__)
+    return data_folder_card_missing(folder) ? ui_text("launcher.setup.dest_card") : ui_text("launcher.setup.dest_phone");
+#else
+    return data_folder_display(folder);
+#endif
+}
+
 /* The dialog for the step the game is at. */
 HomeDialog setup_dialog(Launcher *l) {
     SetupScreen &s = l->setup;
@@ -1953,9 +1981,8 @@ HomeDialog setup_dialog(Launcher *l) {
     HomeDialog d;
     const auto button = [&d](int id, const char *key) {
 #if defined(__ANDROID__)
-        /* The program reaches only its own folder there: no disc as a folder, no other place for the data, and no
-         * program that shows the folder. */
-        if (id == SETUP_BUTTON_FOLDER || id == SETUP_BUTTON_DEST || id == SETUP_BUTTON_OPEN_FOLDER)
+        /* The program reaches only its own folders there: no disc as a folder, and no program that shows the folder. */
+        if (id == SETUP_BUTTON_FOLDER || id == SETUP_BUTTON_OPEN_FOLDER)
             return;
 #endif
         d.buttons.push_back({id, ui_text(key)});
@@ -1975,6 +2002,14 @@ HomeDialog setup_dialog(Launcher *l) {
         return d;
     }
     const bool busy = c.running.load() || l->play_requested, playing = setup_playing(l, s.game);
+    if (s.view != SETUP_VIEW_DEST && data_folder_card_missing(game_folder(l, game))) {
+        d.title = ui_format("launcher.setup.card_out", {game->label});
+        d.text = ui_text("launcher.setup.card_out_text");
+        if (!busy && !playing)
+            button(SETUP_BUTTON_DEST, "launcher.setup.dest_change");
+        button(SETUP_BUTTON_CLOSE, "launcher.setup.close");
+        return d;
+    }
     if (s.view == SETUP_VIEW_DELETE) {
         /* Cancel first: the focus starts on it. */
         d.title = ui_format("launcher.setup.delete_title", {game->label});
@@ -1986,10 +2021,37 @@ HomeDialog setup_dialog(Launcher *l) {
     }
     if (s.view == SETUP_VIEW_DEST) {
         const std::string current = game_folder(l, game);
-        const std::string program_dir = data_folder_program(game->id);
         const std::string default_dir = data_folder_default(game->id);
-        const bool writable = data_folder_program_writable();
         d.title = ui_format("launcher.setup.dest_title", {game->label});
+#if defined(__ANDROID__)
+        const bool phone = true;
+#else
+        const bool phone = std::getenv("ZOHAR_TEST_CARDS") != nullptr;
+#endif
+        if (phone) {
+            /* A phone's applications reach their own folders alone, without a permission for all files: the one in the
+             * phone's storage and the one on each memory card. */
+            const std::vector<DataCard> cards = data_folder_cards();
+            d.text = ui_text(cards.empty() ? "launcher.setup.dest_no_card" : "launcher.setup.dest_card_text");
+            d.rows.push_back({ui_text("launcher.setup.save_to"), dest_name(game_folder(l, game)), false});
+            for (size_t i = 0; i < cards.size() && i <= SETUP_BUTTON_DEST_CARD_LAST - SETUP_BUTTON_DEST_CARD; i++) {
+                const std::string folder = data_folder_on_card(cards[i], game->id);
+                uint64_t free = 0;
+                const std::string name = card_name(cards[i]);
+                if (!cards[i].large)
+                    d.rows.push_back({name, ui_text("launcher.setup.dest_card_fat32"), false});
+                else if (folder_bytes_free(cards[i].root, free))
+                    d.rows.push_back({name, ui_format("launcher.setup.dest_card_free", {size_text(free)}), false});
+                if (cards[i].large && !data_folder_same(current, folder))
+                    d.buttons.push_back({SETUP_BUTTON_DEST_CARD + static_cast<int>(i), name});
+            }
+            if (!data_folder_same(current, default_dir))
+                button(SETUP_BUTTON_DEST_DEFAULT, "launcher.setup.dest_phone");
+            button(SETUP_BUTTON_DEST_BACK, "launcher.setup.delete_no");
+            return d;
+        }
+        const std::string program_dir = data_folder_program(game->id);
+        const bool writable = data_folder_program_writable();
         d.text = ui_text("launcher.setup.dest_text");
         d.rows.push_back({ui_text("launcher.setup.save_to"), data_folder_display(current), false});
         if (writable)
@@ -2011,7 +2073,7 @@ HomeDialog setup_dialog(Launcher *l) {
             d.rows.push_back(
                 {disc_name(disc), ui_text(there ? "launcher.disc_converted" : "launcher.disc_missing"), there});
         }
-        d.rows.push_back({ui_text("launcher.setup.save_to"), data_folder_display(game_folder(l, game)), false});
+        d.rows.push_back({ui_text("launcher.setup.save_to"), dest_name(game_folder(l, game)), false});
         d.rows.push_back({ui_text("launcher.setup.data_size"), size_text(s.bytes[s.game]), false});
         if (s.bytes_free)
             d.rows.push_back({ui_text("launcher.setup.data_free"), size_text(s.bytes_free), false});
@@ -2107,7 +2169,7 @@ HomeDialog setup_dialog(Launcher *l) {
     }
     }
     if (step != SETUP_READY || !missing.empty()) {
-        d.rows.push_back({ui_text("launcher.setup.save_to"), data_folder_display(game_folder(l, game)), false});
+        d.rows.push_back({ui_text("launcher.setup.save_to"), dest_name(game_folder(l, game)), false});
         if (s.bytes_free)
             d.rows.push_back({ui_text("launcher.setup.data_free"), size_text(s.bytes_free), false});
     }
@@ -2151,6 +2213,15 @@ void setup_press_play(Launcher *l, size_t index) {
 
 void setup_button(Launcher *l, int id) {
     SetupScreen &s = l->setup;
+    if (id >= SETUP_BUTTON_DEST_CARD && id <= SETUP_BUTTON_DEST_CARD_LAST) {
+        const std::vector<DataCard> cards = data_folder_cards();
+        const size_t card = static_cast<size_t>(id - SETUP_BUTTON_DEST_CARD);
+        s.view = s.dest_return;
+        /* It may have been taken out meanwhile. */
+        if (card < cards.size() && cards[card].large)
+            setup_take_dest(l, s.game, data_folder_on_card(cards[card], app_games()[s.game]->id));
+        return;
+    }
     switch (id) {
     case SETUP_BUTTON_FILE: setup_choose(l, false); break;
     case SETUP_BUTTON_FOLDER: setup_choose(l, true); break;

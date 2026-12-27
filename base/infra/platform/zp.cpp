@@ -1559,6 +1559,10 @@ bool zp_package_version(char *out, size_t size) {
     return android_call_text("appVersion", out, size);
 }
 
+bool zp_storage_cards(char *out, size_t size) {
+    return android_call_text("storageCards", out, size);
+}
+
 bool zp_report_problem(void) {
     return android_call_int("reportProblem", 0, 0) != 0;
 }
@@ -1976,6 +1980,12 @@ bool zp_device_state(char *out, size_t size) {
 }
 
 bool zp_package_version(char *out, size_t size) {
+    if (out && size)
+        out[0] = 0;
+    return false;
+}
+
+bool zp_storage_cards(char *out, size_t size) {
     if (out && size)
         out[0] = 0;
     return false;

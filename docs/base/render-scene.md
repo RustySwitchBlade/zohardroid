@@ -74,6 +74,8 @@ A **family** is a group of vertex programs that share their purpose. A **variant
 | `ZR_FAMILY_TEX_ENV` | The silhouette pass |
 | `ZR_FAMILY_DROP` | The drop shadow |
 
+On a phone (`zr_phone_way`), the processor's stage takes strips that lie one after another and share their draw as one row of vertices (`ZOHAR_STRIP_ROWS`, `draw_row`): one set-up, one pass of the stage and one draw for the row, where a strip of the original has a dozen vertices or fewer. A second strip that is a draw of its own then follows all first strips of its row, which gives the same picture where the first ones cover what is behind them and write their depth; only where two strips of a row lie at the very same depth a pixel can differ. Everything that needs a strip by itself keeps the old way: the extra outputs, the light per pixel, the shadow records, the motion and the break-up. The vertices of a row are computed four at a time (`ZOHAR_VERTEX_FOURS`, `zr_scene_four.inc`) with the operations of the scalar stage in the same order, so every bit is the same; `ZOHAR_VERTEX_FOURS_CHECK=1` computes both and logs what differs, `2` ends the program at the first difference (the tests `*_phone` run with it).
+
 The variants are the vertex colour alone, three directional lights with ambient, two specular highlight forms (added to the strip or drawn as a second strip), and a reflection map drawn as a second strip. A **second strip** is the same run drawn again with other colours and texture coordinates and its own state, which is how the programs added a highlight or a reflection. The share of a run's reflection strip, from its blend, is given to the frame for the reflect output (`zr_frame_scene_reflect`, see [Per-pixel outputs](render-outputs.md)).
 
 ### Values per material

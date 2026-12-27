@@ -51,6 +51,7 @@ struct DisplayOptions {
     ZcfgOption *pause_unfocused = nullptr; /* bool, followed by the session (session.cpp) */
     ZcfgOption *vertex_stage = nullptr;    /* ZR_VERTEX_STAGE_, applied at the next frame */
     ZcfgOption *resolution = nullptr;      /* DISPLAY_RESOLUTION_, applied at the next frame */
+    ZcfgOption *faster_drawing = nullptr;  /* bool, Android only: display_faster_drawing */
     ZcfgOption *steady_60 = nullptr;       /* bool, Android only: 60 pictures a second before the costly effects */
     ZcfgOption *lighting = nullptr;        /* ZR_LIGHTING_, applied at the next frame */
     ZcfgOption *mipmaps = nullptr;         /* ZR_MIPMAPS_, applied at the next frame */
@@ -100,6 +101,10 @@ enum {
     DISPLAY_RESOLUTION_WINDOW = 7,
     DISPLAY_RESOLUTION_COUNT = 8
 };
+/* With video.faster_drawing off, has this process draw as 0.4.3-android11 did: volume shadows with copies of the picture,
+ * the models' strips and vertices one by one, the long pixel programs, and late pictures held to the television's fields.
+ * Before the renderer is made. */
+void display_faster_drawing(const DisplayOptions &options);
 /* The size a video.resolution value asks the render context for (zr_context_set_resolution):
  * 0 x 0 for the original, ZR_RESOLUTION_WINDOW for the window, else the lines' 4:3 size. */
 void display_resolution_size(int value, int *width, int *height);

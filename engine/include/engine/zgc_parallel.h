@@ -5,9 +5,10 @@
 #include "zohar/zbase.h"
 
 #include <algorithm>
-#include <atomic>
+#include <condition_variable>
 #include <cstddef>
 #include <functional>
+#include <mutex>
 #include <thread>
 #include <vector>
 
@@ -19,36 +20,75 @@ inline unsigned worker_threads(unsigned requested) {
     return std::max(1u, std::min(threads, 64u));
 }
 
-/* Runs work(i) for every i below count on several threads, and emit(i) on the calling
- * thread in the order of i. The work is done in batches, so that only the results of one
- * batch are in memory at a time. emit returns a ZError and stops the run when it is not
- * Z_OK. */
+/* Runs work(i) for every i below count on several threads, and emit(i) on the calling thread in the order of i. The
+ * threads go on with later items while earlier ones are emitted, up to a few for each thread, so that only the results
+ * of those are in memory at a time. So work(i) can run at the same time as emit(k) of a smaller k and must not touch
+ * what that writes. The calling thread works too when the next item to emit is not ready. emit returns a ZError and
+ * stops the run when it is not Z_OK: no emit comes after it, and all work has ended when this returns. */
 template <typename Work, typename Emit>
 int run_ordered(size_t count, unsigned threads, const std::function<bool()> &stop_requested, Work work, Emit emit) {
     threads = std::max(1u, threads);
-    const size_t batch = std::max<size_t>(1, static_cast<size_t>(threads) * 4);
-    for (size_t start = 0; start < count; start += batch) {
-        if (stop_requested && stop_requested())
-            return Z_ERROR_BUSY;
-        const size_t end = std::min(count, start + batch);
-        std::atomic<size_t> next{start};
-        auto loop = [&]() {
-            for (size_t i = next.fetch_add(1); i < end; i = next.fetch_add(1))
-                work(i);
-        };
-        std::vector<std::thread> pool;
-        for (size_t t = 1; t < threads && t < end - start; t++)
-            pool.emplace_back(loop);
-        loop();
-        for (std::thread &t : pool)
-            t.join();
-        for (size_t i = start; i < end; i++) {
-            int result = emit(i);
-            if (result != Z_OK)
+    if (threads == 1 || count < 2) {
+        for (size_t i = 0; i < count; i++) {
+            if (stop_requested && stop_requested())
+                return Z_ERROR_BUSY;
+            work(i);
+            if (const int result = emit(i); result != Z_OK)
                 return result;
         }
+        return Z_OK;
     }
-    return Z_OK;
+    const size_t ahead = static_cast<size_t>(threads) * 4;
+    std::mutex mutex;
+    std::condition_variable room, ready;
+    std::vector<char> done(count, 0);
+    size_t next = 0, emitted = 0; /* the next item to work on, and the items emitted */
+    bool stop = false;
+    auto may_take = [&] { return next < count && next < emitted + ahead; };
+    auto worker = [&] {
+        std::unique_lock<std::mutex> lock(mutex);
+        for (;;) {
+            room.wait(lock, [&] { return stop || next >= count || may_take(); });
+            if (stop || next >= count)
+                return;
+            const size_t i = next++;
+            lock.unlock();
+            work(i);
+            lock.lock();
+            done[i] = 1;
+            if (i == emitted)
+                ready.notify_one();
+        }
+    };
+    std::vector<std::thread> pool;
+    for (size_t t = 1; t < threads && t < count; t++)
+        pool.emplace_back(worker);
+    int result = Z_OK;
+    std::unique_lock<std::mutex> lock(mutex);
+    while (emitted < count && result == Z_OK) {
+        if (done[emitted]) {
+            const size_t i = emitted;
+            lock.unlock();
+            result = stop_requested && stop_requested() ? static_cast<int>(Z_ERROR_BUSY) : emit(i);
+            lock.lock();
+            emitted++;
+            room.notify_all();
+        } else if (may_take()) {
+            const size_t i = next++;
+            lock.unlock();
+            work(i);
+            lock.lock();
+            done[i] = 1;
+        } else {
+            ready.wait(lock, [&] { return done[emitted] != 0; });
+        }
+    }
+    stop = true;
+    lock.unlock();
+    room.notify_all();
+    for (std::thread &t : pool)
+        t.join();
+    return result;
 }
 
 } // namespace zgc

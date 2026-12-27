@@ -363,6 +363,8 @@ struct ZrGpuPipeline {
     ZrGpuPipeline *kept_all = nullptr;
     /* That with the short program for plain draws (fs_plain of draw.wgsl), made on first use. */
     ZrGpuPipeline *plain = nullptr;
+    /* The same with the alpha test, and that for draws without a texture (fs_plain_tested, fs_flat). */
+    ZrGpuPipeline *plain_tested = nullptr, *flat = nullptr;
     /* That with the filters of the movies, where the others are without (filters_apart), made on first use. */
     ZrGpuPipeline *filtered = nullptr;
     /* Clamp pass for subtract blends on RGBA16F targets (made on first use). */
@@ -375,6 +377,8 @@ struct ZrGpuPipeline {
         delete above[1];
         delete kept_all;
         delete plain;
+        delete plain_tested;
+        delete flat;
         delete filtered;
         delete zero_clamp;
     }
@@ -1107,8 +1111,8 @@ uint64_t pipeline_key(const ZrGpuPipelineDesc &desc) {
     key = key * 3 + (!depth_only && desc.blend_enable ? desc.blend_d % 3 : 0);
     key = key * 5 + (has_depth ? desc.depth_test % 5 : 0);
     key = key * 2 + (has_depth && desc.depth_write ? 1 : 0);
-    key = key * 3 + (has_depth ? desc.mask_test % 3 : 0);
-    key = key * 3 + (has_depth ? desc.mask_write % 3 : 0);
+    key = key * 4 + (has_depth ? desc.mask_test % 4 : 0);
+    key = key * 4 + (has_depth ? desc.mask_write % 4 : 0);
     key = key * 4 + (depth_only ? 0 : (desc.color_mask & 3));
     key = key * 3 + desc.topology % 3;
     key = key * 2 + (has_depth ? 1 : 0);
@@ -1141,22 +1145,35 @@ uint64_t pipeline_key(const ZrGpuPipelineDesc &desc) {
  * reference value they also decide is set per draw. */
 uint64_t handle_key(const ZrGpuPipelineDesc &desc) {
     ZrGpuPipelineDesc shared = desc;
-    int test = desc.mask_test % 3, write = desc.mask_write % 3;
-    if (test != ZR_MASK_TEST_OFF) {
+    int test = desc.mask_test % 4, write = desc.mask_write % 4;
+    if (test == ZR_MASK_TEST_ONCE) {
+        shared.mask_write = write == ZR_MASK_WRITE_CLEAR ? ZR_MASK_WRITE_CLEAR : ZR_MASK_WRITE_KEEP;
+    } else if (test != ZR_MASK_TEST_OFF) {
         bool writes_opposite = (test == ZR_MASK_TEST_SET && write == ZR_MASK_WRITE_CLEAR) ||
                                (test == ZR_MASK_TEST_CLEAR && write == ZR_MASK_WRITE_SET);
         shared.mask_test = ZR_MASK_TEST_SET;
         shared.mask_write = writes_opposite ? ZR_MASK_WRITE_CLEAR : ZR_MASK_WRITE_KEEP;
-    } else {
+    } else if (write != ZR_MASK_WRITE_FRESH) {
         shared.mask_write = write != ZR_MASK_WRITE_KEEP ? ZR_MASK_WRITE_SET : ZR_MASK_WRITE_KEEP;
     }
     return pipeline_key(shared);
 }
 
-uint64_t pipeline_handle_key(const ZrGpuPipelineDesc &desc, int part, bool discards, bool plain = false,
+/* Whether the short programs take their options as numbers worked out once a draw, and draws with an alpha test or without
+ * a texture have one too (short_uniform). */
+bool more_plain() {
+    static const bool wanted = zr_phone_way("ZOHAR_MORE_PLAIN");
+    return wanted;
+}
+
+/* The short programs for plain draws (draw.wgsl): with a texture (fs_plain, with discards fs_plain_tested) or without
+ * (fs_flat). */
+enum ShortProgram { kWhole = 0, kPlain = 1, kFlat = 2 };
+
+uint64_t pipeline_handle_key(const ZrGpuPipelineDesc &desc, int part, bool discards, int plain = kWhole,
                              bool filtered = false) {
     return ((handle_key(desc) * 4 + static_cast<uint64_t>(part)) * 2 + (discards ? 0 : 1)) |
-           (plain ? uint64_t(1) << 63 : 0) | (filtered ? uint64_t(1) << 62 : 0);
+           (plain == kPlain ? uint64_t(1) << 63 : plain == kFlat ? uint64_t(1) << 61 : 0) | (filtered ? uint64_t(1) << 62 : 0);
 }
 
 /* Whether the draws of a state may take the short program for plain draws: they write the picture alone, with nothing
@@ -1166,6 +1183,18 @@ bool plain_state(const ZrGpuPipelineDesc &desc) {
     return wanted && !desc.depth_only && desc.view == ZR_GPU_VIEW_NONE && !desc.polygon_lines && !desc.lighting &&
            !desc.second && !desc.occlude && !desc.soft_particle && !desc.dither &&
            (desc.output_write & desc.outputs) == 0 && desc.topology % 3 == ZR_TOPOLOGY_TRIANGLES;
+}
+
+/* The states whose short programs with the test and without a texture are made ahead, beside the plain one, and only those
+ * take them: a phone's driver needs a moment for a program, and one that is made at the first draw holds the picture up.
+ * With the test: the glow and the sheets of the effects, which lie over the picture many times. Without a texture: the
+ * alpha of the whole picture, fades, and the front of the shadows' volumes. */
+bool tested_ahead(const ZrGpuPipelineDesc &desc) {
+    return more_plain() && desc.blend_enable && !desc.depth_write && (desc.color_mask & ZR_COLOR_MASK_RGB) &&
+           desc.mask_test == ZR_MASK_TEST_OFF && desc.mask_write == ZR_MASK_WRITE_KEEP;
+}
+bool flat_ahead(const ZrGpuPipelineDesc &desc) {
+    return more_plain() && !desc.depth_write && desc.color_mask != 0;
 }
 
 /* Whether the draw programs leave out the bicubic and the Lanczos filter, which are more than the rest of them together
@@ -1770,8 +1799,8 @@ static ZrGpuPipelineDesc zero_clamp_desc(const ZrGpuPipelineDesc &base) {
     if (desc.depth_write && desc.depth_test == ZR_DEPTH_GREATER)
         desc.depth_test = ZR_DEPTH_EQUAL;
     desc.depth_write = 0;
-    const int mask_test = desc.mask_test % 3;
-    const int mask_write = desc.mask_write % 3;
+    const int mask_test = desc.mask_test % 4;
+    const int mask_write = desc.mask_write % 4;
     if (mask_test == ZR_MASK_TEST_SET && mask_write == ZR_MASK_WRITE_CLEAR)
         desc.mask_test = ZR_MASK_TEST_CLEAR;
     else if (mask_test == ZR_MASK_TEST_CLEAR && mask_write == ZR_MASK_WRITE_SET)
@@ -1888,7 +1917,7 @@ static WGPURenderPipeline build_render_pipeline_handle(WGPUDevice device, const 
 /* Prepares all device-owned shaders, layouts, and descriptor fields for a draw pipeline on the main
  * thread. When p_out is non-null, fills its metadata fields too. */
 static void prepare_draw_pipeline(ZrGpuDevice *d, const ZrGpuPipelineDesc &desc, const AboveDraw *above, int part,
-                                  bool discards, bool plain, PreparedDrawPipeline &prep, ZrGpuPipeline *p_out,
+                                  bool discards, int plain, PreparedDrawPipeline &prep, ZrGpuPipeline *p_out,
                                   bool filtered = false) {
     prep = {};
     const bool depth_only = desc.depth_only != 0;
@@ -2008,7 +2037,10 @@ static void prepare_draw_pipeline(ZrGpuDevice *d, const ZrGpuPipelineDesc &desc,
         if (second)
             vertex_entry = reads_surface ? "vs_outputs_second" : "vs_second";
         if (plain)
-            fragment_entry = "fs_plain";
+            fragment_entry = plain == kFlat  ? "fs_flat"
+                             : discards       ? "fs_plain_tested"
+                             : more_plain()   ? "fs_plain"
+                                              : "fs_plain_looked_up";
     }
     const double level_rule = desc.second ? desc.second - 1 : 0;
     const bool eff_discards = !depth_only && (discards || desc.view != ZR_GPU_VIEW_NONE);
@@ -2057,9 +2089,17 @@ static void prepare_draw_pipeline(ZrGpuDevice *d, const ZrGpuPipelineDesc &desc,
         face.failOp = WGPUStencilOperation_Keep;
         face.depthFailOp = WGPUStencilOperation_Keep;
         face.passOp = WGPUStencilOperation_Keep;
-        int test = desc.mask_test % 3, write = desc.mask_write % 3;
-        uint32_t stencil_ref = 0;
-        if (test != ZR_MASK_TEST_OFF) {
+        int test = desc.mask_test % 4, write = desc.mask_write % 4;
+        uint32_t stencil_ref = 0, read_bits = 1, write_bits = 1;
+        if (test == ZR_MASK_TEST_ONCE) {
+            /* The mask set and the mark clear: turning both over leaves the mark alone, turning the mark over
+             * leaves both. */
+            face.compare = WGPUCompareFunction_Equal;
+            face.passOp = WGPUStencilOperation_Invert;
+            stencil_ref = 1;
+            read_bits = 3;
+            write_bits = write == ZR_MASK_WRITE_CLEAR ? 3 : 2;
+        } else if (test != ZR_MASK_TEST_OFF) {
             face.compare = WGPUCompareFunction_Equal;
             stencil_ref = test == ZR_MASK_TEST_SET ? 1 : 0;
             bool writes_opposite = (test == ZR_MASK_TEST_SET && write == ZR_MASK_WRITE_CLEAR) ||
@@ -2068,7 +2108,8 @@ static void prepare_draw_pipeline(ZrGpuDevice *d, const ZrGpuPipelineDesc &desc,
                 face.passOp = WGPUStencilOperation_Invert;
         } else if (write != ZR_MASK_WRITE_KEEP) {
             face.passOp = WGPUStencilOperation_Replace;
-            stencil_ref = write == ZR_MASK_WRITE_SET ? 1 : 0;
+            stencil_ref = write == ZR_MASK_WRITE_CLEAR ? 0 : 1;
+            write_bits = write == ZR_MASK_WRITE_FRESH ? 3 : 1;
         }
         if (p_out) {
             p_out->stencil_reference = stencil_ref;
@@ -2077,8 +2118,8 @@ static void prepare_draw_pipeline(ZrGpuDevice *d, const ZrGpuPipelineDesc &desc,
         }
         prep.depth.stencilFront = face;
         prep.depth.stencilBack = face;
-        prep.depth.stencilReadMask = 1;
-        prep.depth.stencilWriteMask = face.passOp != WGPUStencilOperation_Keep ? 1 : 0;
+        prep.depth.stencilReadMask = read_bits;
+        prep.depth.stencilWriteMask = face.passOp != WGPUStencilOperation_Keep ? write_bits : 0;
     }
 
     if (p_out) {
@@ -2113,7 +2154,7 @@ static void prepare_draw_pipeline(ZrGpuDevice *d, const ZrGpuPipelineDesc &desc,
 /* A pipeline of a state, or with above the draw number part (1 or 2) of the pixels whose blend
  * factor is above 1.0. */
 ZrGpuPipeline *create_pipeline(ZrGpuDevice *d, const ZrGpuPipelineDesc &desc, const AboveDraw *above = nullptr,
-                               int part = 0, bool discards = true, bool plain = false, bool filtered = false) {
+                               int part = 0, bool discards = true, int plain = kWhole, bool filtered = false) {
     ZrGpuPipeline *p = new ZrGpuPipeline();
     PreparedDrawPipeline prep;
     prepare_draw_pipeline(d, desc, above, part, discards, plain, prep, p, filtered);
@@ -2161,7 +2202,7 @@ ZrGpuPipeline *create_pipeline(ZrGpuDevice *d, const ZrGpuPipelineDesc &desc, co
                        desc.blend_enable, desc.blend_a, desc.blend_b, desc.blend_c, desc.blend_d, desc.depth_test,
                        desc.depth_write, desc.mask_test, desc.mask_write, desc.color_mask, desc.topology, desc.has_depth,
                        desc.outputs, desc.output_write, desc.output_source, desc.lighting, desc.second, desc.dither,
-                       desc.occlude, desc.color_format, desc.soft_particle, part, discards ? 1 : 0, plain ? 1 : 0);
+                       desc.occlude, desc.color_format, desc.soft_particle, part, discards ? 1 : 0, plain);
     }
     if (timed)
         zlog_write(log_channel(), ZLOG_DEBUG, "draw program %zu built in %.1f ms: %s, %s%s%s%s%s%s", d->programs.size(),
@@ -2578,6 +2619,7 @@ void on_timing_map(WGPUMapAsyncStatus status, WGPUStringView, void *user, void *
  * timer reads no clock. */
 std::atomic<bool> g_phase_timing{false};
 std::atomic<uint64_t> g_phase_ns[ZR_GPU_PHASES];
+std::atomic<uint64_t> g_passes_begun{0};
 struct PhaseTimer {
     int phase;
     bool on = g_phase_timing.load(std::memory_order_relaxed);
@@ -3214,6 +3256,7 @@ void encode_commands(ZrGpuDevice *d, WGPUCommandEncoder encoder) {
             rp.depthStencilAttachment = cmd.depth ? &depth : nullptr;
             WGPUPassTimestampWrites times;
             rp.timestampWrites = time_pass(d, cmd.depth ? ZR_GPU_TIMED_DEPTH : ZR_GPU_TIMED_FLAT, times);
+            g_passes_begun.fetch_add(1, std::memory_order_relaxed);
             pass = wgpuCommandEncoderBeginRenderPass(encoder, &rp);
             stats.passes++;
             const ZrGpuTexture *pass_target = cmd.color ? cmd.color : cmd.depth;
@@ -3487,6 +3530,7 @@ void encode_commands(ZrGpuDevice *d, WGPUCommandEncoder encoder) {
             rp.depthStencilAttachment = &depth;
             WGPUPassTimestampWrites times;
             rp.timestampWrites = time_pass(d, ZR_GPU_TIMED_SHADOW, times);
+            g_passes_begun.fetch_add(1, std::memory_order_relaxed);
             pass = wgpuCommandEncoderBeginRenderPass(encoder, &rp);
             stats.passes++;
             pass_width = pass_height = cmd.shadow_map->size;
@@ -3557,6 +3601,7 @@ void encode_commands(ZrGpuDevice *d, WGPUCommandEncoder encoder) {
             rp.depthStencilAttachment = &depth;
             WGPUPassTimestampWrites times;
             rp.timestampWrites = time_pass(d, ZR_GPU_TIMED_SHADOW, times);
+            g_passes_begun.fetch_add(1, std::memory_order_relaxed);
             pass = wgpuCommandEncoderBeginRenderPass(encoder, &rp);
             stats.passes++;
             pass_width = pass_height = cmd.shadow_map->size;
@@ -3630,6 +3675,7 @@ void encode_commands(ZrGpuDevice *d, WGPUCommandEncoder encoder) {
                     max_rp.depthStencilAttachment = &max_depth;
                     WGPUPassTimestampWrites max_times;
                     max_rp.timestampWrites = time_pass(d, ZR_GPU_TIMED_SHADOW, max_times);
+                    g_passes_begun.fetch_add(1, std::memory_order_relaxed);
                     WGPURenderPassEncoder max_pass = wgpuCommandEncoderBeginRenderPass(encoder, &max_rp);
                     stats.passes++;
                     if (d->shadow_group) {
@@ -3702,6 +3748,7 @@ void encode_commands(ZrGpuDevice *d, WGPUCommandEncoder encoder) {
             rp.colorAttachments = &color;
             WGPUPassTimestampWrites times;
             rp.timestampWrites = time_pass(d, ZR_GPU_TIMED_VIEWS, times);
+            g_passes_begun.fetch_add(1, std::memory_order_relaxed);
             WGPURenderPassEncoder resolve = wgpuCommandEncoderBeginRenderPass(encoder, &rp);
             wgpuRenderPassEncoderSetPipeline(resolve, cmd.resolve);
             wgpuRenderPassEncoderSetBindGroup(resolve, 0, cmd.group, 0, nullptr);
@@ -3723,6 +3770,7 @@ void encode_commands(ZrGpuDevice *d, WGPUCommandEncoder encoder) {
             rp.colorAttachments = &color;
             WGPUPassTimestampWrites times;
             rp.timestampWrites = time_pass(d, cmd.timing, times);
+            g_passes_begun.fetch_add(1, std::memory_order_relaxed);
             WGPURenderPassEncoder image = wgpuCommandEncoderBeginRenderPass(encoder, &rp);
             /* Programs drawn one after the other over the same target share a pass on a phone, whose card holds the
              * target near it for the length of a pass. */
@@ -6218,6 +6266,8 @@ int zr_gpu_warm_draw_programs(ZrGpuDevice *d, const ZrGpuWarmDesc *desc, bool (*
                 {none, 0, 0, 0, ZR_DEPTH_GREATER, 0, keep, all, true},
                 {none, 0, 0, 0, ZR_DEPTH_GREATER, 0, keep, ZR_COLOR_MASK_RGB, true},
                 {none, 0, 0, 0, ZR_DEPTH_GREATER, 0, ZR_MASK_WRITE_SET, ZR_COLOR_MASK_ALPHA, false},
+                {none, 0, 0, 0, ZR_DEPTH_GREATER, 0, ZR_MASK_WRITE_FRESH, ZR_COLOR_MASK_ALPHA, false},
+                {none, 0, 0, 0, ZR_DEPTH_GREATER, 0, ZR_MASK_WRITE_CLEAR, 0, false},
                 {ZR_SEL_CS, ZR_SEL_CD, ZR_SEL_AS, ZR_SEL_CD, ZR_DEPTH_ALWAYS, 0, keep, all, true},
                 {ZR_SEL_CS, ZR_SEL_CD, ZR_SEL_AS, ZR_SEL_CD, ZR_DEPTH_ALWAYS, 0, ZR_MASK_WRITE_CLEAR, all, false},
                 {ZR_SEL_CS, ZR_SEL_CD, ZR_SEL_AS, ZR_SEL_CD, ZR_DEPTH_GREATER, 1, keep, all, false},
@@ -6247,6 +6297,19 @@ int zr_gpu_warm_draw_programs(ZrGpuDevice *d, const ZrGpuWarmDesc *desc, bool (*
                     enqueue(state);
                 }
             }
+            /* The front of a shadow's volume (ZR_MASKTEST_ONCE). */
+            ZrGpuPipelineDesc once = opaque;
+            once.blend_enable = 1;
+            once.blend_a = ZR_SEL_CS;
+            once.blend_b = ZR_SEL_CD;
+            once.blend_c = ZR_SEL_FIX;
+            once.blend_d = ZR_SEL_CD;
+            once.depth_test = ZR_DEPTH_GREATER;
+            once.depth_write = 0;
+            once.mask_test = ZR_MASK_TEST_ONCE;
+            once.mask_write = ZR_MASK_WRITE_CLEAR;
+            once.color_mask = all;
+            enqueue(once);
             if (desc->occlude)
                 for (int l = 0; l <= (lit ? 1 : 0); l++) {
                     ZrGpuPipelineDesc state = blended;
@@ -6422,7 +6485,7 @@ int zr_gpu_warm_draw_programs(ZrGpuDevice *d, const ZrGpuWarmDesc *desc, bool (*
             bool has_above = false;
             int part = 0;
             bool discards = true;
-            bool plain = false;
+            int plain = kWhole;
             uint64_t key = 0;
         };
         struct ParallelJob {
@@ -6440,7 +6503,7 @@ int zr_gpu_warm_draw_programs(ZrGpuDevice *d, const ZrGpuWarmDesc *desc, bool (*
             std::vector<JobSpec> specs;
             std::unordered_map<uint64_t, size_t> job_by_key;
             auto queue_spec = [&](const ZrGpuPipelineDesc &jdesc, const AboveDraw *above, int part, bool discards,
-                                  bool plain = false) {
+                                  int plain = kWhole) {
                 const bool eff_discards = !jdesc.depth_only && (discards || jdesc.view != ZR_GPU_VIEW_NONE);
                 const uint64_t key = pipeline_handle_key(jdesc, part, eff_discards, plain);
                 if (d->handles.find(key) != d->handles.end() || job_by_key.find(key) != job_by_key.end())
@@ -6464,8 +6527,13 @@ int zr_gpu_warm_draw_programs(ZrGpuDevice *d, const ZrGpuWarmDesc *desc, bool (*
                 queue_spec(keyed, nullptr, 0, true);
                 if (!keyed.depth_only && keyed.view == ZR_GPU_VIEW_NONE)
                     queue_spec(keyed, nullptr, 0, false);
-                if (plain_state(keyed))
-                    queue_spec(keyed, nullptr, 0, false, true);
+                if (plain_state(keyed)) {
+                    queue_spec(keyed, nullptr, 0, false, kPlain);
+                    if (tested_ahead(keyed))
+                        queue_spec(keyed, nullptr, 0, true, kPlain);
+                    if (flat_ahead(keyed))
+                        queue_spec(keyed, nullptr, 0, false, kFlat);
+                }
                 if (entry.extras_above && !keyed.depth_only) {
                     const AbovePlan plan = above_plan(keyed);
                     for (int k = 0; k < plan.count; k++) {
@@ -6598,9 +6666,27 @@ int zr_gpu_warm_draw_programs(ZrGpuDevice *d, const ZrGpuWarmDesc *desc, bool (*
                     }
                 }
                 if (!p->plain && plain_state(p->desc)) {
-                    commit_handle(pipeline_handle_key(p->desc, 0, false, true));
+                    commit_handle(pipeline_handle_key(p->desc, 0, false, kPlain));
                     programs = d->programs.size();
-                    p->plain = create_pipeline(d, p->desc, nullptr, 0, false, true);
+                    p->plain = create_pipeline(d, p->desc, nullptr, 0, false, kPlain);
+                    if (d->programs.size() != programs && !go_on()) {
+                        cut = true;
+                        break;
+                    }
+                }
+                if (!p->plain_tested && plain_state(p->desc) && tested_ahead(p->desc)) {
+                    commit_handle(pipeline_handle_key(p->desc, 0, true, kPlain));
+                    programs = d->programs.size();
+                    p->plain_tested = create_pipeline(d, p->desc, nullptr, 0, true, kPlain);
+                    if (d->programs.size() != programs && !go_on()) {
+                        cut = true;
+                        break;
+                    }
+                }
+                if (!p->flat && plain_state(p->desc) && flat_ahead(p->desc)) {
+                    commit_handle(pipeline_handle_key(p->desc, 0, false, kFlat));
+                    programs = d->programs.size();
+                    p->flat = create_pipeline(d, p->desc, nullptr, 0, false, kFlat);
                     if (d->programs.size() != programs && !go_on()) {
                         cut = true;
                         break;
@@ -7130,29 +7216,108 @@ void overlap_runs(const ZrGpuDevice *d, int topology, bool indexed, uint32_t fir
     }
 }
 
-/* Whether a draw asks for nothing but its texture times the vertex color (fs_plain of draw.wgsl). */
-bool plain_fits(const ZrGpuPipeline *p, const ZrGpuDrawParams &params, const DrawUniform &u) {
+/* The short program that gives a draw's picture, beside its alpha test: nothing but its texture times the vertex color, or
+ * the vertex color alone (fs_plain and fs_flat of draw.wgsl). */
+int short_program(const ZrGpuPipeline *p, const ZrGpuDrawParams &params, const DrawUniform &u) {
     const uint32_t textured = (u.packed0[0] >> 6) & 3u;
-    return plain_state(p->desc) && textured != 0 && params.tfx == 0 && !params.fog_enable && params.alpha_aa == 0 &&
-           params.sample_filter == 0 && (u.packed0[1] & ~0xBu) == 0 && u.light[1] == 0 && u.levels[2] == 0.0f &&
-           u.levels[3] >= 0.0f && u.bias[0] == 0.0f && u.bias[1] == 0.0f;
+    if (!plain_state(p->desc) || params.fog_enable || params.alpha_aa != 0 || params.sample_filter != 0 ||
+        (u.packed0[1] & ~0xBu) != 0 || u.light[1] != 0)
+        return kWhole;
+    if (textured == 0)
+        return flat_ahead(p->desc) ? kFlat : kWhole;
+    return params.tfx == 0 && u.levels[2] == 0.0f && u.levels[3] >= 0.0f && u.bias[0] == 0.0f && u.bias[1] == 0.0f ? kPlain
+                                                                                                                   : kWhole;
 }
 
 /* The pipeline of a draw that takes one of the movies' filters, where the usual one is without (filters_apart). */
 ZrGpuPipeline *filtered_pipeline(ZrGpuDevice *d, ZrGpuPipeline *p) {
     if (!p->filtered)
-        p->filtered = create_pipeline(d, p->desc, nullptr, 0, true, false, true);
+        p->filtered = create_pipeline(d, p->desc, nullptr, 0, true, kWhole, true);
     return p->filtered;
 }
 
+/* The alphas that pass a draw's test as one range of alpha / 128, low up to high. The test looks at whole levels, which
+ * are cut in the middle between two; a little less than the middle, so that an alpha that lies on it falls to the side it
+ * has there whatever the card's last digit is. False for a test that takes two ranges. */
+bool short_test(const ZrGpuDrawParams &params, float *low, float *high) {
+    const float reference = static_cast<float>(params.alpha_ref), none = -1.0f, all = 1e6f;
+    const auto cut = [](float level) { return (level - 0.5f - 0.0005f) / 128.0f; };
+    float from = none, to = all;
+    int test = params.alpha_test;
+    bool invert = params.alpha_test_invert != 0;
+    if (reference == 0.0f && (test == ZR_ATEST_NOTEQUAL || test == ZR_ATEST_EQUAL)) {
+        /* No level lies below 0. */
+        invert = invert != (test == ZR_ATEST_EQUAL);
+        test = ZR_ATEST_GREATER;
+    }
+    switch (test) {
+    case ZR_ATEST_ALWAYS: break;
+    case ZR_ATEST_LESS: to = cut(reference); break;
+    case ZR_ATEST_LEQUAL: to = cut(reference + 1.0f); break;
+    case ZR_ATEST_GEQUAL: from = cut(reference); break;
+    case ZR_ATEST_GREATER: from = cut(reference + 1.0f); break;
+    case ZR_ATEST_EQUAL:
+        if (invert)
+            return false;
+        from = cut(reference);
+        to = cut(reference + 1.0f);
+        break;
+    default: return false;
+    }
+    if (invert) {
+        /* The other side of the one end the range has. */
+        const bool above = from != none;
+        const float end = above ? from : to;
+        from = above ? none : end;
+        to = above ? end : all;
+    }
+    *low = from;
+    *high = to;
+    return true;
+}
+
+/* The parameters of a draw for its short program: what it takes from the draw's options, as numbers (short_shade in
+ * draw.wgsl). */
+DrawUniform short_uniform(const DrawUniform &u, int program, const ZrGpuDrawParams &params) {
+    DrawUniform s = u;
+    const uint32_t textured = (u.packed0[0] >> 6) & 3u, premultiply = u.packed0[1] & 3u;
+    const bool takes_alpha = program == kPlain && params.tcc != 0, open = (u.packed0[1] & 8u) != 0;
+    s.levels[0] = takes_alpha ? 0.0f : 255.0f / 128.0f;
+    s.levels[1] = takes_alpha ? (textured == 2u ? 128.0f : 255.0f) * 255.0f / (128.0f * 128.0f) : 0.0f;
+    s.levels[2] = premultiply == ZR_PREMULTIPLY_NONE  ? 1.0f
+                  : premultiply == ZR_PREMULTIPLY_FIX ? static_cast<float>(u.packed0[2] >> 24) / 128.0f
+                                                      : 0.0f;
+    s.levels[3] = premultiply == ZR_PREMULTIPLY_ALPHA ? 1.0f : 0.0f;
+    s.bias[0] = open ? 1e30f : 1.0f;
+    s.bias[1] = -1.0f;
+    s.bias[2] = 1e6f;
+    short_test(params, &s.bias[1], &s.bias[2]);
+    return s;
+}
+
 /* The pipeline of a draw that keeps every pixel: without discards, so that the depth test runs before its fragment
- * stage, and with the short program where that is enough. */
-ZrGpuPipeline *kept_all_pipeline(ZrGpuDevice *d, ZrGpuPipeline *p, const ZrGpuDrawParams &params, const DrawUniform &u) {
-    const bool plain = plain_fits(p, params, u);
-    ZrGpuPipeline *&kept = plain ? p->plain : p->kept_all;
+ * stage, and with a short program where that is enough, whose parameters go to uniform then. */
+ZrGpuPipeline *kept_all_pipeline(ZrGpuDevice *d, ZrGpuPipeline *p, const ZrGpuDrawParams &params, const DrawUniform &u,
+                                 uint32_t *uniform) {
+    const int program = short_program(p, params, u);
+    ZrGpuPipeline *&kept = program == kPlain ? p->plain : program == kFlat ? p->flat : p->kept_all;
     if (!kept)
-        kept = create_pipeline(d, p->desc, nullptr, 0, false, plain);
+        kept = create_pipeline(d, p->desc, nullptr, 0, false, program);
+    if (program != kWhole && more_plain())
+        *uniform = uniform_of(d, short_uniform(u, program, params));
     return kept;
+}
+
+/* The pipeline of a draw with an alpha test: the short program with the test where that is enough, else the state's. */
+ZrGpuPipeline *tested_pipeline(ZrGpuDevice *d, ZrGpuPipeline *p, const ZrGpuDrawParams &params, const DrawUniform &u,
+                               uint32_t *uniform) {
+    float low, high;
+    if (!tested_ahead(p->desc) || p->desc.view != ZR_GPU_VIEW_NONE || short_program(p, params, u) != kPlain || !short_test(params, &low, &high))
+        return p;
+    if (!p->plain_tested)
+        p->plain_tested = create_pipeline(d, p->desc, nullptr, 0, true, kPlain);
+    *uniform = uniform_of(d, short_uniform(u, kPlain, params));
+    return p->plain_tested;
 }
 
 void record_draw(ZrGpuDevice *d, ZrGpuPipeline *p, ZrGpuTexture *texture, int sampler, bool indexed, uint32_t first,
@@ -7411,7 +7576,9 @@ void record_draw(ZrGpuDevice *d, ZrGpuPipeline *p, ZrGpuTexture *texture, int sa
             cmd.pipeline = filtered_pipeline(d, p);
         } else if (params->alpha_test == ZR_ATEST_ALWAYS && !params->alpha_test_invert &&
                    p->desc.view == ZR_GPU_VIEW_NONE) {
-            cmd.pipeline = kept_all_pipeline(d, p, *params, u);
+            cmd.pipeline = kept_all_pipeline(d, p, *params, u, &cmd.uniform);
+        } else {
+            cmd.pipeline = tested_pipeline(d, p, *params, u, &cmd.uniform);
         }
         emit_draw(cmd, u, cmd.pipeline, 0u);
         return;
@@ -7426,7 +7593,9 @@ void record_draw(ZrGpuDevice *d, ZrGpuPipeline *p, ZrGpuTexture *texture, int sa
             cmd.pipeline = filtered_pipeline(d, p);
         } else if (params->alpha_test == ZR_ATEST_ALWAYS && !params->alpha_test_invert &&
                    p->desc.view == ZR_GPU_VIEW_NONE) {
-            cmd.pipeline = kept_all_pipeline(d, p, *params, u);
+            cmd.pipeline = kept_all_pipeline(d, p, *params, u, &cmd.uniform);
+        } else {
+            cmd.pipeline = tested_pipeline(d, p, *params, u, &cmd.uniform);
         }
         emit_draw(cmd, u, cmd.pipeline, 0u);
         return;
@@ -8296,6 +8465,10 @@ int zr_gpu_pass_timing_state(void) {
     return g_pass_timing_state.load(std::memory_order_relaxed);
 }
 
+uint64_t zr_gpu_passes_begun(void) {
+    return g_passes_begun.load(std::memory_order_relaxed);
+}
+
 void zr_gpu_phase_ns(uint64_t out[ZR_GPU_PHASES]) {
     for (int i = 0; i < ZR_GPU_PHASES; i++)
         out[i] = g_phase_ns[i].load();
@@ -8434,6 +8607,7 @@ void record_present(ZrGpuDevice *d, WGPUCommandEncoder encoder, WGPUTextureView 
     rp.colorAttachments = &color;
     WGPUPassTimestampWrites times;
     rp.timestampWrites = time_pass(d, ZR_GPU_TIMED_PRESENT, times);
+    g_passes_begun.fetch_add(1, std::memory_order_relaxed);
     WGPURenderPassEncoder pass = wgpuCommandEncoderBeginRenderPass(encoder, &rp);
     if (game_target) {
         int x = 0, y = 0, w = d->surface_width, h = d->surface_height;
@@ -8488,6 +8662,7 @@ void record_present(ZrGpuDevice *d, WGPUCommandEncoder encoder, WGPUTextureView 
         zr_gpu_styled_record(d->styled, encoder, view, d->surface_format, d->surface_width, d->surface_height, styled);
         color.loadOp = WGPULoadOp_Load;
         rp.timestampWrites = nullptr;
+        g_passes_begun.fetch_add(1, std::memory_order_relaxed);
         pass = wgpuCommandEncoderBeginRenderPass(encoder, &rp);
     } else {
         zr_gpu_styled_rest(d->styled);

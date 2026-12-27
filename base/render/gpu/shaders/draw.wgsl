@@ -1231,12 +1231,35 @@ fn fs_main(in: VertexOut) -> @location(0) vec4f {
     return draw_color(in);
 }
 
-// fs_main for the draws that ask for nothing but a texture times the vertex color: no test, no fog, no levels, no
-// second layer, no factor above 1.0 (plain_fits of zr_gpu.cpp says which). The sheets of light of an attack lie over the
-// whole picture several times, and a phone pays for every option that such a pixel only looks at. The arithmetic is
-// that of layer_color, premultiplied and blend_part_keep, in their order.
+// The short programs: fs_main for the draws that ask for nothing but a texture times the vertex color, or the vertex
+// color alone: no fog, no levels, no second layer, no factor above 1.0 (short_program of zr_gpu.cpp says which). The
+// sheets of light of an attack lie over the whole picture dozens of times, and a phone pays for every option that such a
+// pixel only looks at, and for every division. So the draw's options come as numbers to multiply with, in the places of
+// the levels and the bias, which these draws do not have (short_uniform), on the scale of the target (alpha 128 and color
+// 255 are 1.0):
+//   levels.x + texel alpha * levels.y   what the vertex alpha is multiplied by (the texture's alpha takes part or not)
+//   levels.z + alpha * levels.w         what the color is multiplied by (no factor, the alpha or FIX)
+//   bias.x                              the largest color
+//   bias.y up to bias.z                 the alphas that pass the test
+// The steps are those of layer_color, premultiplied and alpha_passes.
+fn short_shade(color: vec3f, alpha: f32) -> vec4f {
+    let most = vec3f(draw.bias.x);
+    return vec4f(min(min(color, most) * (draw.levels.z + alpha * draw.levels.w), most), min(alpha, 1.0));
+}
+
+fn short_alpha(color_alpha: f32, texel_alpha: f32) -> f32 {
+    return min(color_alpha * (draw.levels.x + texel_alpha * draw.levels.y), 1.9921875);
+}
+
 @fragment
 fn fs_plain(in: VertexOut) -> @location(0) vec4f {
+    let texel = textureSample(tex, samp, in.uv);
+    return short_shade(texel.rgb * in.color.rgb * 1.9921875, short_alpha(in.color.a, texel.a));
+}
+
+// fs_plain as it was, with the draw's options looked up for each pixel: for players who turn the faster ways off.
+@fragment
+fn fs_plain_looked_up(in: VertexOut) -> @location(0) vec4f {
     let texel = textureSample(tex, samp, in.uv);
     let hdr = (draw.packed0.y & 8u) != 0u;
     let at = select(texel.a * 255.0, texel.a * 128.0, draw_textured() == 2u);
@@ -1246,4 +1269,22 @@ fn fs_plain(in: VertexOut) -> @location(0) vec4f {
     let alpha = select(af, min(at * af / 128.0, 255.0), draw_tcc() != 0u);
     let color = premultiplied(rgb, alpha, draw.packed0.y & 3u, draw_fix(), false, hdr);
     return vec4f(color / 255.0, min(alpha / 128.0, 1.0));
+}
+
+// With the alpha test: the glow leaves out the pixels with an alpha of 0.
+@fragment
+fn fs_plain_tested(in: VertexOut) -> @location(0) vec4f {
+    let texel = textureSample(tex, samp, in.uv);
+    let alpha = short_alpha(in.color.a, texel.a);
+    if (alpha < draw.bias.y || alpha >= draw.bias.z) {
+        discard;
+    }
+    return short_shade(texel.rgb * in.color.rgb * 1.9921875, alpha);
+}
+
+// Without a texture: every picture of a field has three or four over the whole picture that only write the alpha and
+// the mask.
+@fragment
+fn fs_flat(in: VertexOut) -> @location(0) vec4f {
+    return short_shade(in.color.rgb, short_alpha(in.color.a, 0.0));
 }

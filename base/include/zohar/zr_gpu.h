@@ -103,8 +103,10 @@ enum { ZR_SEL_AS = 0, ZR_SEL_AD = 1, ZR_SEL_FIX = 2, ZR_SEL_ONE = 3 };
 enum { ZR_PREMULTIPLY_NONE = 0, ZR_PREMULTIPLY_ALPHA = 1, ZR_PREMULTIPLY_FIX = 2 };
 enum { ZR_DEPTH_ALWAYS = 0, ZR_DEPTH_GEQUAL = 1, ZR_DEPTH_GREATER = 2, ZR_DEPTH_NEVER = 3, ZR_DEPTH_EQUAL = 4 };
 /* The mask bit: the top alpha bit of the original frame buffer, kept in the stencil buffer. */
-enum { ZR_MASK_TEST_OFF = 0, ZR_MASK_TEST_SET = 1, ZR_MASK_TEST_CLEAR = 2 };
-enum { ZR_MASK_WRITE_KEEP = 0, ZR_MASK_WRITE_SET = 1, ZR_MASK_WRITE_CLEAR = 2 };
+/* Bit 1 beside it is the mark of ZR_MASK_TEST_ONCE: the test passes where the mask is set and the mark
+ * is not, and sets the mark. ZR_MASK_WRITE_FRESH sets the mask and clears the mark. */
+enum { ZR_MASK_TEST_OFF = 0, ZR_MASK_TEST_SET = 1, ZR_MASK_TEST_CLEAR = 2, ZR_MASK_TEST_ONCE = 3 };
+enum { ZR_MASK_WRITE_KEEP = 0, ZR_MASK_WRITE_SET = 1, ZR_MASK_WRITE_CLEAR = 2, ZR_MASK_WRITE_FRESH = 3 };
 enum { ZR_COLOR_MASK_RGB = 1, ZR_COLOR_MASK_ALPHA = 2 };
 enum { ZR_TOPOLOGY_TRIANGLES = 0, ZR_TOPOLOGY_LINES = 1, ZR_TOPOLOGY_POINTS = 2 };
 
@@ -1065,6 +1067,8 @@ enum {
 };
 void zr_gpu_set_phase_timing(bool on);
 void zr_gpu_phase_ns(uint64_t out[ZR_GPU_PHASES]);
+/* The render passes begun since then, all devices together. */
+uint64_t zr_gpu_passes_begun(void);
 /* Controls GPU pass timestamp queries: 0 disables pass timestamps (zero overhead during normal
  * play); N > 0 samples 1 out of every N frames. Safe from any thread. */
 void zr_gpu_set_pass_timing(uint32_t every_n_frames);

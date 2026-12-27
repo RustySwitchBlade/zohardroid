@@ -215,6 +215,20 @@ void display_register_options(ZcfgRegistry *r, DisplayOptions *o) {
 #if defined(__ANDROID__)
     now.description_key = "settings.video.steady_60";
     o->steady_60 = zcfg_register_bool(r, "video.steady_60", false, &now);
+    ZcfgMeta next_start = {"settings.video.faster_drawing", ZCFG_APPLY_RESTART};
+    o->faster_drawing = zcfg_register_bool(r, "video.faster_drawing", true, &next_start);
+#endif
+}
+
+void display_faster_drawing(const DisplayOptions &options) {
+#if defined(__ANDROID__)
+    /* The ways of 0.4.3-android12, each with a switch of its own for measuring, which keeps the last word. They are looked
+     * up once, at the first picture. */
+    if (options.faster_drawing && !zcfg_get_bool(options.faster_drawing))
+        for (const char *way : {"ZOHAR_SHADOW_MARKS", "ZOHAR_STRIP_ROWS", "ZOHAR_VERTEX_FOURS", "ZOHAR_MORE_PLAIN", "ZOHAR_LATE_AT_ONCE"})
+            setenv(way, "0", 0);
+#else
+    (void)options;
 #endif
 }
 

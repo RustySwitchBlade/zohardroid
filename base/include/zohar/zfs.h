@@ -40,6 +40,9 @@ ZpkWriter *zpk_writer_open_resumable_from(const char *path, uint32_t kind, const
 /* True when the writer already holds an entry with this key and tag (from an earlier run). */
 bool zpk_writer_has(const ZpkWriter *w, const char *key, uint32_t tag);
 uint64_t zpk_writer_entry_count(const ZpkWriter *w);
+/* How many threads pack, the caller's own among them: one for each core when this is not called, 1 for none beside the
+ * caller. The file is the same with any number. An error of the drive can show a few chunks after the one that met it. */
+void zpk_writer_threads(ZpkWriter *w, int threads);
 /* Adds a whole entry from memory. */
 int zpk_writer_add(ZpkWriter *w, const char *key, const void *data, size_t size, uint32_t tag, uint32_t flags);
 /* Adds an entry in pieces, for data that does not fit in memory. */

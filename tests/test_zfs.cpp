@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cstdio>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
@@ -30,10 +31,96 @@ static std::vector<uint8_t> read_all(ZfsSystem *fs, const char *key) {
     return data;
 }
 
+/* The file does not depend on how many threads pack it: whole, and stopped and continued in the middle. */
+static void test_writer_threads(const std::string &folder) {
+    /* What packs well, what does not, and both kinds of entries, around the size of a chunk. */
+    std::vector<std::vector<uint8_t>> files;
+    uint32_t x = 1;
+    for (size_t size : {size_t(0), size_t(1), size_t(1000), size_t(ZPK_CHUNK_SIZE - 1), size_t(ZPK_CHUNK_SIZE),
+                        size_t(ZPK_CHUNK_SIZE + 1), size_t(ZPK_CHUNK_SIZE * 7 + 5000), size_t(300000), size_t(20)}) {
+        for (int kind = 0; kind < 3; kind++) {
+            std::vector<uint8_t> data(size);
+            for (size_t k = 0; k < size; k++) {
+                x = x * 1664525u + 1013904223u;
+                data[k] = static_cast<uint8_t>(kind == 0 ? k / 97 : kind == 1 ? x >> 24 : (x >> 28) * (k % 5 == 0));
+            }
+            files.push_back(std::move(data));
+        }
+    }
+    const uint8_t identity[16] = {7};
+    auto read_all = [](const std::string &path) {
+        std::vector<uint8_t> out;
+        if (std::FILE *f = std::fopen(path.c_str(), "rb")) {
+            uint8_t buffer[65536];
+            for (size_t n; (n = std::fread(buffer, 1, sizeof(buffer), f)) > 0;)
+                out.insert(out.end(), buffer, buffer + n);
+            std::fclose(f);
+        }
+        return out;
+    };
+    std::vector<uint8_t> first;
+    for (int threads : {1, 2, 5, 0}) { /* 0: the writer's own number */
+        for (size_t stop : {size_t(0), size_t(5), size_t(19)}) {
+            const std::string path = folder + "/threads.zpk";
+            std::remove(path.c_str());
+            for (int run = stop ? 0 : 1; run < 2; run++) {
+                ZpkWriter *w = zpk_writer_open_resumable(path.c_str(), ZPK_KIND_MAIN, identity, 3);
+                ZTEST_CHECK(w != nullptr);
+                if (!w)
+                    return;
+                if (threads)
+                    zpk_writer_threads(w, threads);
+                ZTEST_CHECK_EQ(zpk_writer_entry_count(w), run && stop ? stop : 0);
+                for (size_t k = 0; k < files.size(); k++) {
+                    const std::string key = "file" + std::to_string(k);
+                    if (zpk_writer_has(w, key.c_str(), 0))
+                        continue;
+                    if (run == 0 && k == stop)
+                        break;
+                    ZTEST_CHECK_EQ(zpk_writer_begin(w, key.c_str(), 0, k % 4 == 3 ? ZPK_ENTRY_RAW : 0), Z_OK);
+                    for (size_t at = 0; at < files[k].size(); at += 100000)
+                        ZTEST_CHECK_EQ(zpk_writer_append(w, files[k].data() + at, std::min<size_t>(100000, files[k].size() - at)),
+                                       Z_OK);
+                    ZTEST_CHECK_EQ(zpk_writer_end(w), Z_OK);
+                }
+                if (run == 0) { /* in the middle of an entry, which the next run writes anew */
+                    zpk_writer_begin(w, "half", 0, 0);
+                    zpk_writer_append(w, files[18].data(), files[18].size());
+                    zpk_writer_suspend(w);
+                } else {
+                    ZTEST_CHECK_EQ(zpk_writer_finish(w), Z_OK);
+                }
+            }
+            const std::vector<uint8_t> file = read_all(path);
+            if (first.empty())
+                first = file;
+            ZTEST_CHECK(!file.empty() && file == first);
+        }
+    }
+    ZpkPack *pack = zpk_open((folder + "/threads.zpk").c_str(), nullptr);
+    ZTEST_CHECK(pack != nullptr);
+    for (size_t k = 0; pack && k < files.size(); k++) {
+        const int64_t index = zpk_find(pack, ("file" + std::to_string(k)).c_str(), 0);
+        ZTEST_CHECK(index >= 0 && zpk_verify_entry(pack, static_cast<uint64_t>(index)) == Z_OK);
+        std::vector<uint8_t> back(files[k].size());
+        ZTEST_CHECK(back.empty() || zpk_read(pack, static_cast<uint64_t>(index), 0, back.data(), back.size()) == Z_OK);
+        ZTEST_CHECK(back == files[k]);
+    }
+    if (pack)
+        zpk_close(pack);
+    /* Given up with work under way. */
+    ZpkWriter *w = zpk_writer_create((folder + "/given-up.zpk").c_str(), ZPK_KIND_MAIN, identity, 3);
+    zpk_writer_threads(w, 4);
+    zpk_writer_add(w, "a", files[18].data(), files[18].size(), 0, 0);
+    zpk_writer_abort(w);
+    ZTEST_CHECK(read_all(folder + "/given-up.zpk").empty());
+}
+
 int main(int argc, char **argv) {
     std::filesystem::path dir = std::filesystem::path(argc > 1 ? argv[1] : ".") / "test_zfs_work";
     std::filesystem::remove_all(dir);
     std::filesystem::create_directories(dir / "loose" / "data");
+    test_writer_threads(dir.string());
     std::string main_path = (dir / "main.zpk").string();
     std::string over_path = (dir / "over.zpk").string();
 

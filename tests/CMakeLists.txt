@@ -165,6 +165,9 @@ target_link_libraries(test_display_options PRIVATE zohar_app_headers)
 zohar_test(test_zmem test_zmem.cpp)
 zohar_test(test_zrt test_zrt.cpp)
 zohar_test(test_zrt_speed test_zrt_speed.cpp)
+# A late picture shown at once, as on a phone (late_at_once in zrt.cpp).
+zohar_test(test_zrt_late test_zrt_late.cpp)
+set_tests_properties(test_zrt_late PROPERTIES ENVIRONMENT "ZOHAR_LATE_AT_ONCE=1")
 # The float trap, which exists on one kind of system only and is skipped on the others.
 zohar_test(test_zrt_float_trap test_zrt_float_trap.cpp)
 set_tests_properties(test_zrt_float_trap PROPERTIES SKIP_RETURN_CODE 77)
@@ -530,6 +533,9 @@ endif()
 # of several languages.
 zohar_test(test_game_files test_game_files.cpp ${PROJECT_SOURCE_DIR}/app/settings/data_folder.cpp)
 target_link_libraries(test_game_files PRIVATE zohar_app_headers zohar_app_convert zohar_utf8)
+# Memory cards of a phone as a place for converted data.
+zohar_test(test_data_cards test_data_cards.cpp ${PROJECT_SOURCE_DIR}/app/settings/data_folder.cpp)
+target_link_libraries(test_data_cards PRIVATE zohar_app_headers zohar_app_convert zohar_utf8)
 
 # Game code. Each test links the game's unit libraries it needs, with stand-ins for what it does not link.
 if(TARGET zohar_x1_main AND ZOHAR_GAME_LINK_TESTS)
@@ -859,6 +865,10 @@ if(TARGET zohar_x1_main AND ZOHAR_GAME_LINK_TESTS)
     target_link_options(test_x1_shadow PRIVATE -Wl,--allow-multiple-definition)
     add_test(NAME test_x1_shadow COMMAND test_x1_shadow)
     set_tests_properties(test_x1_shadow PROPERTIES SKIP_RETURN_CODE 77 LABELS gpu)
+    # The same with the marks of the volume shadows in place of the copies of the picture (ZOHAR_SHADOW_MARKS).
+    add_test(NAME test_x1_shadow_phone COMMAND test_x1_shadow)
+    set_tests_properties(test_x1_shadow_phone PROPERTIES SKIP_RETURN_CODE 77 LABELS gpu
+        ENVIRONMENT "ZOHAR_PHONE_WAYS=1;ZOHAR_DROP_AT_END=1;ZOHAR_VERTEX_FOURS_CHECK=2" DEPENDS test_x1_shadow)
 
     # A scene's resources read from its archive: model twins of the members, window textures, sound.
     if(TARGET zohar_x1_ov01)
@@ -1564,7 +1574,7 @@ set_tests_properties(test_zr_outputs PROPERTIES SKIP_RETURN_CODE 77 LABELS gpu)
 function(zohar_phone_test name)
     add_test(NAME ${name}_phone COMMAND ${name} ${ARGN} WORKING_DIRECTORY ${CMAKE_SOURCE_DIR})
     set_tests_properties(${name}_phone PROPERTIES SKIP_RETURN_CODE 77 LABELS gpu
-        ENVIRONMENT "ZOHAR_PHONE_WAYS=1;ZOHAR_DROP_AT_END=1")
+        ENVIRONMENT "ZOHAR_PHONE_WAYS=1;ZOHAR_DROP_AT_END=1;ZOHAR_VERTEX_FOURS_CHECK=2")
 endfunction()
 zohar_phone_test(test_zr ${CMAKE_CURRENT_BINARY_DIR} default)
 zohar_phone_test(test_zr_scene ${CMAKE_CURRENT_BINARY_DIR} default)

@@ -486,6 +486,9 @@ void zr_frame_scene_indexed(ZrFrame *f, const Zr2dVertex *vertices, int vertex_c
  * card's output finds them where the card writes them. Null ends the layer. */
 bool zr_frame_scene_second(ZrFrame *f, const ZrState *second, uint32_t lighting, int alpha_low = 0,
                            int alpha_high = 255, int first_low = 0, int first_high = 255);
+/* Whether a draw of the state covers what is behind it although it blends: ZR_BLEND_NORMAL with every pixel's alpha at
+ * 128, for vertex alphas in alpha_low to alpha_high. */
+bool zr_frame_scene_opaque(const ZrState *state, int alpha_low, int alpha_high);
 /* Whether the draws of a state can blend with a factor above 1.0 (an alpha or FIX above 128 as C of
  * a blend that is not an addition or a subtraction) when every vertex alpha byte lies in alpha_low to
  * alpha_high: the device then draws the pixels above 1.0 in pairs of draws in the order of the
@@ -542,6 +545,10 @@ int zr_frame_card_draw(ZrFrame *f, uint32_t first_index, uint32_t count, bool se
 bool zr_frame_card_continue(ZrFrame *f, uint32_t first_index, uint32_t count);
 /* convert of zr_frame.cpp: the device vertex of a 2D vertex. */
 void zr_frame_convert(const Zr2dVertex *v, ZrGpuVertex *out);
+/* zr_frame_scene_indexed with vertices that are the device's already: the triangles of a row of strips, whose corners rise
+ * from the first triangle to the last, without a surface of the extra outputs. */
+void zr_frame_scene_row(ZrFrame *f, const ZrGpuVertex *vertices, const uint32_t *indices, uint32_t index_count,
+                        const ZrGpuVertex *second);
 /* zr_scene.cpp: the 114 unit vectors that normal indices select, 3 floats each. */
 const float *zr_scene_normal_table();
 /* zr_scene.cpp: the alpha bytes the vertex stage writes for k times a vertex alpha c, for every c

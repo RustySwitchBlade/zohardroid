@@ -201,6 +201,10 @@ Settings read_settings(const std::string &path) {
     s.registry = zcfg_registry_create();
     made.push_back(s.registry);
     display_register_options(s.registry, &s.options);
+    if (!s.options.faster_drawing) { /* a phone's */
+        const ZcfgMeta meta = {"settings.video.faster_drawing", ZCFG_APPLY_RESTART};
+        s.options.faster_drawing = zcfg_register_bool(s.registry, "video.faster_drawing", true, &meta);
+    }
     zcfg_load(s.registry, path.c_str());
     return s;
 }
@@ -221,7 +225,7 @@ bool chosen(const Settings &s) {
            zcfg_get_int(s.options.resolution) == DISPLAY_RESOLUTION_1080P &&
            zcfg_get_float(s.options.shadow_softness) == 1.7f &&
            zcfg_get_float(s.options.shadow_strength) == 0.123456789f && zcfg_get_int(s.options.aspect) == 1 &&
-           zcfg_get_int(s.options.vertex_stage) == ZR_VERTEX_STAGE_FAST;
+           zcfg_get_int(s.options.vertex_stage) == ZR_VERTEX_STAGE_FAST && zcfg_get_bool(s.options.faster_drawing);
 }
 
 /* Whether the safe ones are: the picture's shape is none of them. */
@@ -230,7 +234,7 @@ bool safe(const Settings &s, int stage) {
            zcfg_get_int(s.options.materials) == ZR_MATERIALS_CLASSIC && zcfg_get_int(s.options.hdr) == ZR_HDR_OFF &&
            zcfg_get_int(s.options.resolution) == DISPLAY_RESOLUTION_ORIGINAL &&
            zcfg_is_default(s.options.shadow_softness) && zcfg_get_int(s.options.aspect) == 1 &&
-           zcfg_get_int(s.options.vertex_stage) == stage;
+           zcfg_get_int(s.options.vertex_stage) == stage && !zcfg_get_bool(s.options.faster_drawing);
 }
 
 void test_start_guard(const std::string &folder) {
@@ -305,6 +309,7 @@ void test_start_guard(const std::string &folder) {
     ZTEST_CHECK_EQ(zcfg_get_int(read_settings(path).options.vertex_stage), ZR_VERTEX_STAGE_FAST);
     start_guard_end(g);
     ZTEST_CHECK_EQ(zcfg_get_int(read_settings(path).options.vertex_stage), ZR_VERTEX_STAGE_PRECISE);
+    ZTEST_CHECK(!zcfg_get_bool(read_settings(path).options.faster_drawing));
     ZTEST_CHECK(!start_guard_changed(begin(path, crash, &s)));
 
     start_guard_end(nullptr);

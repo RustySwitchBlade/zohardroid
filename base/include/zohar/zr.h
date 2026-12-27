@@ -67,9 +67,13 @@ enum {
     ZR_MASK_KEEP = 0,      /* leave the mask as it is */
     ZR_MASK_SET = 1,       /* set it on drawn pixels */
     ZR_MASK_CLEAR = 2,     /* clear it on drawn pixels */
-    ZR_MASK_FROM_ALPHA = 3 /* set where source alpha is 128 or more, clear elsewhere (two draws) */
+    ZR_MASK_FROM_ALPHA = 3, /* set where source alpha is 128 or more, clear elsewhere (two draws) */
+    ZR_MASK_SET_FRESH = 4   /* set it on drawn pixels and take back their mark (ZR_MASKTEST_ONCE) */
 };
-enum { ZR_MASKTEST_NONE = 0, ZR_MASKTEST_WHERE_SET = 1, ZR_MASKTEST_WHERE_CLEAR = 2 };
+/* ZR_MASKTEST_ONCE: where the mask is set and no draw with this test has drawn since the last
+ * ZR_MASK_SET_FRESH. What it draws, it marks, whatever the draw writes to the mask. Not for blends
+ * that subtract or whose factor is above 1.0, which are drawn in several parts. */
+enum { ZR_MASKTEST_NONE = 0, ZR_MASKTEST_WHERE_SET = 1, ZR_MASKTEST_WHERE_CLEAR = 2, ZR_MASKTEST_ONCE = 3 };
 enum { ZR_WRITE_R = 1, ZR_WRITE_G = 2, ZR_WRITE_B = 4, ZR_WRITE_A = 8, ZR_WRITE_RGB = 7, ZR_WRITE_ALL = 15 };
 /* ZR_TEXTURE_AUX is the auxiliary target of the last zr_target_aux_begin before the draw. */
 enum { ZR_TEXTURE_NONE = 0, ZR_TEXTURE_IMAGE = 1, ZR_TEXTURE_CAPTURE = 2, ZR_TEXTURE_AUX = 3 };
@@ -466,6 +470,9 @@ void zr_target_capture_for_frame(ZrFrame *f, int slot);
  * on), and the rest of the slot holds what it held. For draws that read the picture at their own place, as the
  * passes of a shadow volume do: a copy of the whole picture for each costs more than they do. */
 void zr_target_capture_area(ZrFrame *f, int slot, float x0, float y0, float x1, float y1);
+/* Whether draws that must not touch a pixel twice take ZR_MASKTEST_ONCE instead of a capture of what
+ * the draws before them left (ZOHAR_SHADOW_MARKS, a phone's way): each capture ends the render pass. */
+int zr_mask_marks(void);
 /* Reads pixels of the last executed frame's game target in the game's picture units: x, y, width
  * and height are pixels of the ZR_GAME_WIDTH by ZR_GAME_HEIGHT picture whatever the internal
  * resolution. A larger target gives, for each picture pixel, the target pixel whose sample lies

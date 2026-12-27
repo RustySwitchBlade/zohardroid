@@ -76,6 +76,8 @@
 #define SHADOW_ORIGIN_Y ((2048 - ZR_GAME_HEIGHT / 2) * 16)
 /* The depth of the sprite that sets the mask: everything but the nearest depths. */
 #define SHADOW_MASK_SPRITE_DEPTH 0x00F00000u
+/* The shadow strengths for which the marks and the picture's alpha say the same (shadow_volume_draw). */
+#define SHADOW_MARKS_FIT(alpha) ((alpha) >= 16 && (alpha) <= 120)
 /* Where the front quads take the picture's texel: the original's texture origin in the
  * drawing coordinates, half a pixel left of and 9/16 of a pixel above the picture's
  * corner, so that each pixel reads its own texel. */
@@ -298,7 +300,7 @@ static void shadow_begin_draw(void *user) {
     state.depth_test = ZR_DEPTH_GREATER;
     state.depth_write = 0;
     state.color_mask = ZR_WRITE_A;
-    state.mask_write = ZR_MASK_SET;
+    state.mask_write = zr_mask_marks() ? ZR_MASK_SET_FRESH : ZR_MASK_SET;
     memset(corners, 0, sizeof(corners));
     /* The whole picture, which may be wider than the original's and has it in its middle. */
     corners[0].x = -(x1_frame_picture_extend() * 16);
@@ -388,6 +390,19 @@ static void shadow_volume_capture(ZrFrame *frame, const ActDropShadowDraw *draw,
     }
 }
 
+/* The back faces set the mask again where they are in front of the scene. */
+static void shadow_volume_back(ZrFrame *frame, const ActDropShadowDraw *draw) {
+    ZrState state;
+
+    zr_state_default(&state);
+    state.depth_test = ZR_DEPTH_GREATER;
+    state.depth_write = 0;
+    state.color_mask = 0;
+    state.mask_write = ZR_MASK_SET;
+    zr_2d_set_state(frame, &state);
+    shadow_volume_side(frame, draw, 1, 0x80000000u);
+}
+
 /* One volume segment (the passes described at the top of the file): the back faces clear
  * the mask where they are in front of the scene, the front faces darken by the shadow
  * strength where they are in front of the scene, the mask is set and the pixel's alpha is
@@ -408,6 +423,26 @@ static void shadow_volume_draw(void *user) {
     zr_2d_set_state(frame, &state);
     shadow_volume_side(frame, draw, 1, 0);
 
+    /* Where the marks are used, "still the begin's 128" is "not drawn on by front quads since the
+     * begin", and the picture need not be read: each capture ends the render pass, up to 24 times for
+     * a figure, and a phone's chip then writes and reads back the whole picture. In the range of
+     * SHADOW_MARKS_FIT both say the same: the byte A that a darkening leaves fails the test of every
+     * later strength in the range, (At * A) >> 7 being at least one below A. */
+    if (zr_mask_marks() && SHADOW_MARKS_FIT(draw->alpha)) {
+        zr_state_default(&state);
+        state.blend = ZR_BLEND_FIXED;
+        state.fixed_alpha = (u8)draw->alpha;
+        state.depth_test = ZR_DEPTH_GREATER;
+        state.depth_write = 0;
+        state.color_mask = ZR_WRITE_ALL;
+        state.mask_test = ZR_MASKTEST_ONCE;
+        state.mask_write = ZR_MASK_CLEAR;
+        zr_2d_set_state(frame, &state);
+        shadow_volume_side(frame, draw, 2, (u32)draw->alpha << 24);
+        shadow_volume_back(frame, draw);
+        return;
+    }
+
     /* The texture flush: the front quads read the picture as it is now. The original's
      * alpha test sees the whole byte. Here the mask test takes its top bit and the alpha
      * test the rest, which the capture holds: 128 where nothing darkened the pixel. */
@@ -421,7 +456,8 @@ static void shadow_volume_draw(void *user) {
     state.alpha_ref = (u8)draw->alpha;
     state.alpha_fail = ZR_AFAIL_KEEP;
     state.color_mask = ZR_WRITE_ALL;
-    state.mask_test = ZR_MASKTEST_WHERE_SET;
+    /* Marked as well, so that a later segment inside the range leaves these pixels alone. */
+    state.mask_test = zr_mask_marks() && draw->alpha < 128 ? ZR_MASKTEST_ONCE : ZR_MASKTEST_WHERE_SET;
     state.mask_write = draw->alpha >= 128 ? ZR_MASK_SET : ZR_MASK_CLEAR;
     state.texture.kind = ZR_TEXTURE_CAPTURE;
     state.texture.slot = SHADOW_CAPTURE_SLOT;
@@ -431,14 +467,7 @@ static void shadow_volume_draw(void *user) {
     state.clamp_v = 1;
     zr_2d_set_state(frame, &state);
     shadow_volume_side(frame, draw, 2, (u32)draw->alpha << 24);
-
-    zr_state_default(&state);
-    state.depth_test = ZR_DEPTH_GREATER;
-    state.depth_write = 0;
-    state.color_mask = 0;
-    state.mask_write = ZR_MASK_SET;
-    zr_2d_set_state(frame, &state);
-    shadow_volume_side(frame, draw, 1, 0x80000000u);
+    shadow_volume_back(frame, draw);
 }
 
 /* Index of the first active camera of the studio, 8 when there is none. */

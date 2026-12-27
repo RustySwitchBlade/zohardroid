@@ -7,7 +7,9 @@
 
 #include <algorithm>
 #include <cctype>
+#include <chrono>
 #include <cstdio>
+#include <cstdlib>
 #include <filesystem>
 #include <system_error>
 
@@ -190,6 +192,127 @@ bool data_folder_program_writable() {
     std::fclose(f);
     std::filesystem::remove(probe, ec);
     return true;
+}
+
+namespace {
+
+/* The volume of a folder on removable storage, "/storage/ABCD-1234", or empty: the storage inside a phone has names of its
+ * own there. */
+std::string card_volume(const std::string &folder) {
+    const std::string storage = "/storage/";
+    if (folder.compare(0, storage.size(), storage) != 0)
+        return std::string();
+    const std::string name = folder.substr(storage.size(), folder.find('/', storage.size()) - storage.size());
+    return name.empty() || name == "emulated" || name == "self" ? std::string() : storage + name;
+}
+
+std::string read_mounts() {
+    std::string text;
+    if (std::FILE *f = std::fopen("/proc/self/mounts", "rb")) {
+        char part[4096];
+        for (size_t n; (n = std::fread(part, 1, sizeof(part), f)) > 0;)
+            text.append(part, n);
+        std::fclose(f);
+    }
+    return text;
+}
+
+std::string card_lines() {
+    if (const char *test = std::getenv("ZOHAR_TEST_CARDS"))
+        return test;
+    char lines[4096];
+    return zp_storage_cards(lines, sizeof(lines)) ? lines : "";
+}
+
+} // namespace
+
+bool data_folder_mount_is_fat32(const std::string &mounts, const std::string &folder) {
+    const std::string volume = card_volume(folder);
+    if (volume.empty())
+        return false;
+    /* The card itself is mounted below /mnt/media_rw under the volume's name; what the application sees below /storage is a
+     * view of it that does not tell its kind. */
+    const std::string name = volume.substr(volume.rfind('/'));
+    for (size_t at = 0; at < mounts.size();) {
+        const size_t end = std::min(mounts.find('\n', at), mounts.size());
+        const std::string line = mounts.substr(at, end - at);
+        at = end + 1;
+        const size_t place = line.find(' '), kind = place == std::string::npos ? place : line.find(' ', place + 1);
+        if (kind == std::string::npos)
+            continue;
+        const std::string where = line.substr(place + 1, kind - place - 1);
+        const std::string type = line.substr(kind + 1, line.find(' ', kind + 1) - kind - 1);
+        if (where.size() < name.size() || where.compare(where.size() - name.size(), name.size(), name) != 0)
+            continue;
+        /* Samsung's sdfat drives FAT32 and exFAT, and says which in its options: fs=vfat:32 or fs=exfat. */
+        if (type == "vfat" || type == "msdos" || line.find("fs=vfat", kind) != std::string::npos ||
+            line.find("fs=fat", kind) != std::string::npos)
+            return true;
+    }
+    return false;
+}
+
+std::vector<DataCard> data_folder_cards() {
+    static std::vector<DataCard> cards;
+    static std::string before;
+    static std::chrono::steady_clock::time_point asked;
+    const auto now = std::chrono::steady_clock::now();
+    if (asked.time_since_epoch().count() != 0 && now - asked < std::chrono::seconds(1))
+        return cards;
+    asked = now;
+    const std::string lines = card_lines();
+    if (lines == before)
+        return cards;
+    before = lines;
+    cards.clear();
+    const std::string mounts = read_mounts();
+    for (size_t at = 0; at < lines.size();) {
+        const size_t end = std::min(lines.find('\n', at), lines.size());
+        const std::string line = lines.substr(at, end - at);
+        at = end + 1;
+        const size_t tab = line.find('\t');
+        DataCard card;
+        card.root = clean_folder(line.substr(0, tab));
+        card.name = tab == std::string::npos ? std::string() : trim_spaces(line.substr(tab + 1));
+        card.large = !data_folder_mount_is_fat32(mounts, card.root);
+        if (!card.root.empty())
+            cards.push_back(card);
+    }
+    return cards;
+}
+
+std::string data_folder_on_card(const DataCard &card, const char *game_id) {
+    const std::string data = join_child(card.root, "data");
+    return game_id && game_id[0] ? join_child(data, game_id) : data;
+}
+
+bool data_folder_card_missing(const std::string &folder) {
+#if !defined(__ANDROID__)
+    /* A computer may have a folder /storage of its own. */
+    if (!std::getenv("ZOHAR_TEST_CARDS"))
+        return false;
+#endif
+    const std::string volume = card_volume(folder);
+    if (volume.empty())
+        return false;
+    for (const DataCard &card : data_folder_cards())
+        if (card_volume(card.root) == volume)
+            return false;
+    return true;
+}
+
+bool data_folder_hit_fat32(const std::string &folder) {
+    if (card_volume(folder).empty())
+        return false;
+    constexpr uintmax_t kLargest = 0xFFFFFFFFu, kNear = 4u << 20; /* a write that would pass the limit is not made */
+    std::error_code ec;
+    for (std::filesystem::directory_iterator i(u8_path(folder), ec), end; !ec && i != end; i.increment(ec)) {
+        std::error_code size_ec;
+        const uintmax_t size = i->file_size(size_ec);
+        if (!size_ec && size <= kLargest && size >= kLargest - kNear)
+            return true;
+    }
+    return false;
 }
 
 bool portable_mode_marker_exists() {

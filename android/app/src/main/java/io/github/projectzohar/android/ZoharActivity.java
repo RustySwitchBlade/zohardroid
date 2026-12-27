@@ -6,9 +6,12 @@ import android.database.Cursor;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
+import android.os.Environment;
 import android.os.Looper;
 import android.os.ParcelFileDescriptor;
 import android.os.SystemClock;
+import android.os.storage.StorageManager;
+import android.os.storage.StorageVolume;
 import android.provider.DocumentsContract;
 import android.provider.OpenableColumns;
 import android.util.Log;
@@ -194,6 +197,30 @@ public class ZoharActivity extends SDLActivity {
 
     public void httpCancel(byte[] agent) {
         Http.cancel(new String(agent, StandardCharsets.UTF_8));
+    }
+
+    /**
+     * This application's own folder on each memory card in the phone, for converted game data (data_folder_cards in
+     * app/settings/data_folder.cpp): a line each, the folder, a tab and the card's name. Such a folder needs no permission.
+     */
+    public String storageCards() {
+        final StringBuilder lines = new StringBuilder();
+        final StorageManager storage = getSystemService(StorageManager.class);
+        for (final File folder : getExternalFilesDirs(null)) {
+            try {
+                // null for a card that is there and cannot be used now.
+                if (folder == null || !Environment.isExternalStorageRemovable(folder)
+                        || !Environment.MEDIA_MOUNTED.equals(Environment.getExternalStorageState(folder)))
+                    continue;
+                final StorageVolume volume = storage != null ? storage.getStorageVolume(folder) : null;
+                final String name = volume != null ? volume.getDescription(this) : null;
+                lines.append(folder.getAbsolutePath()).append('\t')
+                        .append(name != null ? name.replaceAll("[\\t\\n]", " ") : "").append('\n');
+            } catch (final IllegalArgumentException gone) {
+                Log.w("zohar", "a memory card went while it was looked at: " + gone);
+            }
+        }
+        return lines.toString();
     }
 
     /** Called by the native code: this version, as its release is called ("0.4.2-android7"). */

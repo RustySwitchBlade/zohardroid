@@ -325,6 +325,9 @@ bool zp_take_lost_document(char *out, size_t size);
 void zp_perf_monitor(int fps_tenths, int cpu_percent, int gpu_hundredths_ms, int memory_mib);
 /* The version of the installed package ("0.4.2-android7", Android). False, and an empty text, elsewhere. */
 bool zp_package_version(char *out, size_t size);
+/* Android: the application's own folder on each memory card in the phone, a line each: the folder, a tab, the card's name.
+ * False where there is none and on the other systems. */
+bool zp_storage_cards(char *out, size_t size);
 /* The device's heat and battery in a few words, for the play log ("battery 81 % at 37.4 C, charging, heat light").
  * False, and an empty text, where the system does not say (every system but Android). */
 bool zp_device_state(char *out, size_t size);

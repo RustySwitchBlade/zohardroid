@@ -65,7 +65,8 @@ struct PerfStats {
     uint64_t stats_vertex_bytes = 0, stats_index_bytes = 0, stats_uniform_bytes = 0, stats_texture_bytes = 0;
     uint64_t stats_cpu_start_ns = 0, stats_logic_start = 0, stats_skipped_bytes = 0;
     uint64_t stats_scene_vertices = 0, stats_scene_triangles = 0, stats_scene_us = 0, stats_scene_strips = 0,
-             stats_scene_layers = 0, stats_scene_items = 0, stats_scene_prepared = 0;
+             stats_scene_layers = 0, stats_scene_items = 0, stats_scene_prepared = 0, stats_scene_runs = 0,
+             stats_scene_rows = 0, stats_scene_apart = 0, stats_scene_fours = 0;
     /* What the game culled itself, what the scene frustum test culled, and the 2D draws that wrote
      * depth after the scene. */
     uint64_t stats_culled_models = 0, stats_culled_blocks = 0, stats_culled_frustum = 0, stats_depth_after_scene = 0;
@@ -92,6 +93,7 @@ struct PerfStats {
     uint64_t bench_start_ns = 0, bench_cpu_start_ns = 0, bench_logic_start = 0, bench_frames_start = 0;
     uint64_t bench_turns = 0, bench_work_us = 0, bench_work_n = 0, bench_scene_us = 0, bench_card_ns = 0;
     uint64_t bench_phase_start[ZR_GPU_PHASES] = {}, stats_phase_start[ZR_GPU_PHASES] = {};
+    uint64_t stats_passes_start = 0;
     ZrGpuStats bench_timing_start = {};
 };
 
@@ -209,6 +211,7 @@ void stats_clear(PerfStats *s) {
     s->stats_scene_vertices = s->stats_scene_triangles = s->stats_scene_us = s->stats_scene_strips = 0;
     s->stats_scene_layers = 0;
     s->stats_scene_items = 0;
+    s->stats_scene_runs = s->stats_scene_rows = s->stats_scene_apart = s->stats_scene_fours = 0;
     s->stats_scene_prepared = 0;
     s->stats_culled_models = s->stats_culled_blocks = s->stats_culled_frustum = s->stats_depth_after_scene = 0;
     s->stats_blocks_given = s->stats_blocks_hidden = 0;
@@ -290,6 +293,7 @@ void stats_turn(PerfStats *s) {
     if (!s->stats_start_ns) {
         s->stats_start_ns = s->stats_session_start_ns = s->stats_last_turn_ns = now;
         zr_gpu_phase_ns(s->stats_phase_start);
+        s->stats_passes_start = zr_gpu_passes_begun();
         s->stats_frames_start = zr_context_frames(s->render);
         s->stats_cpu_start_ns = process_cpu_ns();
         s->stats_logic_start = zrt_clock_frame_count();
@@ -361,6 +365,10 @@ void stats_turn(PerfStats *s) {
     s->stats_scene_strips += scene.highlight_strips + scene.reflection_strips;
     s->stats_scene_layers += scene.second_layers;
     s->stats_scene_items += scene.items;
+    s->stats_scene_runs += scene.runs;
+    s->stats_scene_rows += scene.rows;
+    s->stats_scene_apart += scene.rows_apart;
+    s->stats_scene_fours += scene.vertices_by_four;
     s->stats_scene_prepared += scene.items_prepared;
     s->stats_culled_models += scene.models_culled_by_caller;
     s->stats_culled_blocks += scene.blocks_culled_by_caller + scene.items_culled;
@@ -652,6 +660,7 @@ void stats_turn(PerfStats *s) {
             static_cast<double>(reads.expand_ns - s->stats_reads_start.expand_ns) / 1e6,
             static_cast<double>(reads.read_ns - s->stats_reads_start.read_ns) / 1e6, game_text);
     if (s->stats_log && s->bench) {
+        const uint64_t passes = zr_gpu_passes_begun();
         uint64_t phase[ZR_GPU_PHASES];
         zr_gpu_phase_ns(phase);
         double ms[ZR_GPU_PHASES];
@@ -661,9 +670,15 @@ void stats_turn(PerfStats *s) {
             s->stats_phase_start[i] = phase[i];
         }
         zlog_write(s->log, ZLOG_INFO,
-                   "calls: ms a picture: encode=%.2f finish=%.2f submit=%.2f acquire=%.2f present=%.2f wait=%.2f",
+                   "calls: ms a picture: encode=%.2f finish=%.2f submit=%.2f acquire=%.2f present=%.2f wait=%.2f, passes=%.1f, "
+                   "strips=%.0f rows=%.0f (apart %.0f) by-four=%.0f",
                    ms[ZR_GPU_PHASE_ENCODE], ms[ZR_GPU_PHASE_FINISH], ms[ZR_GPU_PHASE_SUBMIT],
-                   ms[ZR_GPU_PHASE_ACQUIRE], ms[ZR_GPU_PHASE_PRESENT], ms[ZR_GPU_PHASE_WAIT]);
+                   ms[ZR_GPU_PHASE_ACQUIRE], ms[ZR_GPU_PHASE_PRESENT], ms[ZR_GPU_PHASE_WAIT],
+                   static_cast<double>(passes - s->stats_passes_start) /
+                       static_cast<double>(std::max<uint64_t>(pictures, 1)),
+                   static_cast<double>(s->stats_scene_runs) / turns, static_cast<double>(s->stats_scene_rows) / turns,
+                   static_cast<double>(s->stats_scene_apart) / turns, static_cast<double>(s->stats_scene_fours) / turns);
+        s->stats_passes_start = passes;
     }
     stats_clear(s);
     if (s->stats_log && zr_scene_vertex_stage(s->render) == ZR_VERTEX_STAGE_COMPARE)

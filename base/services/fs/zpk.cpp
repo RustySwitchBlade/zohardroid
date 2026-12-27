@@ -10,10 +10,15 @@
 #include <atomic>
 #include <cerrno>
 #include <chrono>
+#include <condition_variable>
 #include <cstdio>
 #include <cstring>
+#include <deque>
+#include <memory>
+#include <mutex>
 #include <set>
 #include <string>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -66,6 +71,69 @@ struct WriterEntry {
     std::vector<ChunkRecord> chunks;
 };
 
+/* A chunk on its way into the file, or the end of an entry. They are packed by several threads and written in the order
+ * in which they came, so that the file is the same with any number of threads. */
+struct PackJob {
+    std::vector<uint8_t> data, packed;
+    size_t packed_size = 0; /* 0: stored as it is */
+    size_t entry = 0, chunk = 0;
+    bool ends_entry = false; /* nothing to write: the entry's chunks are all in the file now */
+    bool done = false;
+};
+
+void pack_job(PackJob &job, ZSTD_CCtx *cctx, int level) {
+    job.packed.resize(ZSTD_compressBound(job.data.size()));
+    const size_t size =
+        ZSTD_compressCCtx(cctx, job.packed.data(), job.packed.size(), job.data.data(), job.data.size(), level);
+    job.packed_size = ZSTD_isError(size) || size >= job.data.size() ? 0 : size; /* one that does not shrink stays */
+}
+
+/* The threads that pack. The writer's own thread fills, writes and, while it would wait, packs as well. */
+struct PackThreads {
+    std::mutex mutex;
+    std::condition_variable work, finished;
+    std::deque<PackJob *> waiting;
+    std::vector<std::thread> threads;
+    bool stop = false;
+
+    PackThreads(unsigned count, int level) {
+        for (unsigned i = 0; i < count; i++)
+            threads.emplace_back([this, level] {
+                ZSTD_CCtx *cctx = ZSTD_createCCtx();
+                std::unique_lock<std::mutex> lock(mutex);
+                for (;;) {
+                    work.wait(lock, [this] { return stop || !waiting.empty(); });
+                    if (stop)
+                        break;
+                    PackJob *job = waiting.front();
+                    waiting.pop_front();
+                    lock.unlock();
+                    pack_job(*job, cctx, level);
+                    lock.lock();
+                    job->done = true;
+                    finished.notify_one();
+                }
+                lock.unlock();
+                ZSTD_freeCCtx(cctx);
+            });
+    }
+    ~PackThreads() {
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            stop = true;
+        }
+        work.notify_all();
+        for (std::thread &t : threads)
+            t.join();
+    }
+};
+
+/* The threads of a writer that was not told a number. */
+unsigned default_pack_threads() {
+    const unsigned hw = std::thread::hardware_concurrency();
+    return hw > 1 ? std::min(hw - 1, 8u) : 0; /* the writer's own thread is one more */
+}
+
 } // namespace
 
 /* Index blob layout (after decompression):
@@ -86,7 +154,11 @@ struct ZpkWriter {
     uint64_t position = kHeaderSize;
     std::vector<WriterEntry> entries;
     bool open_entry = false;
-    std::vector<uint8_t> pending, packed;
+    std::vector<uint8_t> pending;
+    std::deque<std::unique_ptr<PackJob>> jobs; /* in the order of the file, the writer's own thread's alone */
+    std::vector<std::unique_ptr<PackJob>> spare;
+    std::unique_ptr<PackThreads> packers; /* made with the first chunk that is packed */
+    unsigned pack_threads = default_pack_threads();
     XXH3_state_t *hash_state = nullptr;
     ZSTD_CCtx *cctx = nullptr;
     bool failed = false;
@@ -105,31 +177,17 @@ struct ZpkWriter {
         return true;
     }
 
-    bool flush_chunk() {
-        if (pending.empty())
-            return true;
-        WriterEntry &e = entries.back();
-        ChunkRecord chunk;
-        chunk.offset = position;
-        size_t packed_size = 0;
-        if (!(e.flags & ZPK_ENTRY_RAW)) {
-            packed.resize(ZSTD_compressBound(pending.size()));
-            packed_size = ZSTD_compressCCtx(cctx, packed.data(), packed.size(), pending.data(), pending.size(), level);
-            if (ZSTD_isError(packed_size))
-                packed_size = 0;
-        }
-        bool ok;
-        /* A chunk that does not shrink is stored as it is. */
-        if (packed_size == 0 || packed_size >= pending.size()) {
-            chunk.stored = static_cast<uint32_t>(pending.size()) | kChunkRawBit;
-            ok = write(pending.data(), pending.size());
-        } else {
-            chunk.stored = static_cast<uint32_t>(packed_size);
-            ok = write(packed.data(), packed_size);
-        }
-        e.chunks.push_back(chunk);
-        pending.clear();
-        return ok;
+    /* What is pending goes on its way as a chunk of the open entry. */
+    bool flush_chunk();
+    /* Writes the chunks that are packed, from the oldest on, and waits for them while more than most are under way. */
+    bool settle(size_t most);
+    bool queue(std::unique_ptr<PackJob> job, bool pack);
+    std::unique_ptr<PackJob> new_job() {
+        if (spare.empty())
+            return std::make_unique<PackJob>();
+        std::unique_ptr<PackJob> job = std::move(spare.back());
+        spare.pop_back();
+        return job;
     }
 };
 
@@ -186,6 +244,84 @@ static bool journal_append(ZpkWriter *w, const WriterEntry &e) {
     if (w->position >= w->journal_flushed_pos + kJournalFlushBytes || w->journal_pending.size() >= (256u << 10))
         return journal_flush(w);
     return true;
+}
+
+bool ZpkWriter::queue(std::unique_ptr<PackJob> job, bool pack) {
+    PackJob *raw = job.get();
+    raw->done = !pack;
+    jobs.push_back(std::move(job));
+    if (pack) {
+        if (!packers && pack_threads > 0)
+            packers = std::make_unique<PackThreads>(pack_threads, level);
+        if (packers) {
+            {
+                std::lock_guard<std::mutex> lock(packers->mutex);
+                packers->waiting.push_back(raw);
+            }
+            packers->work.notify_one();
+        } else {
+            pack_job(*raw, cctx, level);
+            raw->done = true;
+        }
+    }
+    /* Two for each thread: one being packed, one ready to be. */
+    return settle(packers ? 2 * packers->threads.size() + 2 : 0);
+}
+
+bool ZpkWriter::flush_chunk() {
+    if (pending.empty())
+        return !failed;
+    WriterEntry &e = entries.back();
+    std::unique_ptr<PackJob> job = new_job();
+    job->data.swap(pending);
+    pending.clear();
+    job->packed_size = 0;
+    job->entry = entries.size() - 1;
+    job->chunk = e.chunks.size();
+    job->ends_entry = false;
+    e.chunks.push_back({0, 0}); /* its place in the file is known when it is written */
+    return queue(std::move(job), !(e.flags & ZPK_ENTRY_RAW));
+}
+
+bool ZpkWriter::settle(size_t most) {
+    while (!jobs.empty()) {
+        PackJob &job = *jobs.front();
+        if (packers) {
+            std::unique_lock<std::mutex> lock(packers->mutex);
+            while (!job.done) {
+                if (jobs.size() <= most)
+                    return !failed;
+                if (!packers->waiting.empty()) {
+                    PackJob *mine = packers->waiting.front();
+                    packers->waiting.pop_front();
+                    lock.unlock();
+                    pack_job(*mine, cctx, level);
+                    lock.lock();
+                    mine->done = true;
+                } else {
+                    packers->finished.wait(lock, [&job, this] { return job.done || !packers->waiting.empty(); });
+                }
+            }
+        }
+        WriterEntry &e = entries[job.entry];
+        if (!failed && job.ends_entry) {
+            if (journal && !journal_append(this, e))
+                failed = true;
+        } else if (!failed) {
+            ChunkRecord &chunk = e.chunks[job.chunk];
+            chunk.offset = position;
+            chunk.stored = job.packed_size ? static_cast<uint32_t>(job.packed_size)
+                                           : static_cast<uint32_t>(job.data.size()) | kChunkRawBit;
+            if (job.packed_size)
+                write(job.packed.data(), job.packed_size);
+            else
+                write(job.data.data(), job.data.size());
+        }
+        job.data.clear();
+        spare.push_back(std::move(jobs.front()));
+        jobs.pop_front();
+    }
+    return !failed;
 }
 
 /* Reads the complete records of a journal. Returns the file position after the last entry's data. */
@@ -387,15 +523,17 @@ int zpk_writer_append(ZpkWriter *w, const void *data, size_t size) {
 int zpk_writer_end(ZpkWriter *w) {
     if (!w->open_entry)
         return Z_ERROR_INVALID_ARGUMENT;
-    bool ok = w->flush_chunk();
+    w->flush_chunk();
     XXH128_canonical_t canonical;
     XXH128_canonicalFromHash(&canonical, XXH3_128bits_digest(w->hash_state));
     std::memcpy(w->entries.back().content_hash, canonical.digest, 16);
     w->open_entry = false;
     w->known.insert({w->entries.back().key, w->entries.back().tag});
-    if (ok && w->journal)
-        ok = journal_append(w, w->entries.back());
-    return ok ? Z_OK : Z_ERROR_IO;
+    /* It counts as complete once all of it is in the file. */
+    std::unique_ptr<PackJob> last = w->new_job();
+    last->entry = w->entries.size() - 1;
+    last->ends_entry = true;
+    return w->queue(std::move(last), false) ? Z_OK : Z_ERROR_IO;
 }
 
 int zpk_writer_add(ZpkWriter *w, const char *key, const void *data, size_t size, uint32_t tag, uint32_t flags) {
@@ -405,7 +543,14 @@ int zpk_writer_add(ZpkWriter *w, const char *key, const void *data, size_t size,
     return result == Z_OK ? zpk_writer_end(w) : result; /* an entry that was not written whole is not ended */
 }
 
+void zpk_writer_threads(ZpkWriter *w, int threads) {
+    w->settle(0);
+    w->packers.reset();
+    w->pack_threads = threads > 1 ? static_cast<unsigned>(threads - 1) : 0;
+}
+
 static void writer_free(ZpkWriter *w) {
+    w->packers.reset(); /* before the chunks that its threads work on */
     if (w->file)
         std::fclose(w->file);
     if (w->journal)
@@ -427,7 +572,7 @@ void zpk_writer_abort(ZpkWriter *w) {
 void zpk_writer_suspend(ZpkWriter *w) {
     /* After a write that failed (the drive is full) the end of the entries before it can be lost too. Those that the
      * journal does not hold yet are written again by the next run. */
-    if (!std::ferror(w->file))
+    if (w->settle(0) && !std::ferror(w->file))
         journal_flush(w);
     writer_free(w);
 }
@@ -435,7 +580,8 @@ void zpk_writer_suspend(ZpkWriter *w) {
 int zpk_writer_finish(ZpkWriter *w) {
     if (w->open_entry)
         zpk_writer_end(w);
-    if (w->journal && !journal_flush(w))
+    w->settle(0);
+    if (w->journal && !w->failed && !journal_flush(w))
         w->failed = true;
     std::vector<size_t> order(w->entries.size());
     for (size_t i = 0; i < order.size(); i++)

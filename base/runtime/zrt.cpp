@@ -552,9 +552,25 @@ void advance_logic_ns_locked(bool whole, bool count, bool span, uint64_t frame_n
         g_clock.logic_ns.fetch_add(delta);
 }
 
+/* Whether a whole frame that is late ends at once, and the next one begins then. The original could only show a picture
+ * at the next even field of the television, so that one of 50 ms lasted 67. A telephone's screen has no such fields,
+ * and one whose pictures take 34 ms would show 15 to 20 of them a second in place of 29. ZOHAR_LATE_AT_ONCE=0 or 1. */
+bool late_at_once() {
+    static const bool wanted = [] {
+        if (const char *value = std::getenv("ZOHAR_LATE_AT_ONCE"))
+            return value[0] != '0';
+#ifdef __ANDROID__
+        return true;
+#else
+        return false;
+#endif
+    }();
+    return wanted;
+}
+
 /* Waits until the frame that began at the previous wait has lasted num / den of the given fields.
  * A new logic frame is counted only when count is set. A whole frame (num == den) that is late
- * ends on a field boundary, a part of one ends at once. */
+ * ends on a field boundary (but see late_at_once), a part of one ends at once. */
 void clock_wait_fields(int fields_per_frame, int *late, bool count, uint32_t num = 1, uint32_t den = 1,
                        uint32_t *actual_millionths = nullptr) {
     if (den == 0 || num == 0 || num > den)
@@ -677,7 +693,7 @@ void clock_wait_fields(int fields_per_frame, int *late, bool count, uint32_t num
              * single-frame draw rate. Leave *late = 0 and *actual_millionths at planned so
              * callers neither pad an extra interlaced field nor double-count catch-up. */
             const bool ff_catchup = !audio && speed > ZRT_SPEED_NORMAL && over <= 150000000ull;
-#ifdef __ANDROID__
+            const bool at_once = whole && count && !actual_millionths && !audio && speed == ZRT_SPEED_NORMAL && late_at_once();
             /* A picture that is late by less than half its time moves nothing: the next one is due when it would have
              * been. Without this every small delay is added to all that follow, and a rate the phone does reach on
              * average is never held. More than that counts as late, as elsewhere, and so does everything after it
@@ -688,13 +704,16 @@ void clock_wait_fields(int fields_per_frame, int *late, bool count, uint32_t num
                 const char *env = std::getenv("ZOHAR_LATE_SPAN");
                 return static_cast<uint64_t>(std::clamp(env ? std::atoi(env) : 50, 0, 100));
             }();
-            const bool slightly_late = on_time && !audio && actual_millionths && speed == ZRT_SPEED_NORMAL &&
-                                       over <= span_of(field_ns) * late_share / 100;
-            on_time = slightly_late;
+#ifdef __ANDROID__
+            const bool forgives = actual_millionths || at_once;
 #else
-            const bool slightly_late = false;
+            const bool forgives = at_once;
             (void)carried;
 #endif
+            const bool slightly_late = on_time && !audio && forgives && speed == ZRT_SPEED_NORMAL &&
+                                       over <= span_of(field_ns) * late_share / 100;
+            if (forgives)
+                on_time = slightly_late;
             if (ff_catchup || slightly_late) {
                 next_start = deadline;
             } else {
@@ -733,7 +752,7 @@ void clock_wait_fields(int fields_per_frame, int *late, bool count, uint32_t num
                 } else {
                     if (audio) {
                         next_start = extra > kAudioCatchupMaxFields ? now : deadline;
-                    } else if (extra > 30 || !whole || speed > ZRT_SPEED_NORMAL) {
+                    } else if (extra > 30 || !whole || at_once || speed > ZRT_SPEED_NORMAL) {
                         next_start = now;
                     }
                     if (!audio)
@@ -868,5 +887,14 @@ uint32_t zrt_clock_mark_span(int fields_per_frame, bool tick) {
 }
 
 void zrt_clock_wait_field(int *late) {
+    /* The field that a late frame waited for to end on an even one. */
+    if (late_at_once() && g_clock.speed.load() == ZRT_SPEED_NORMAL) {
+        std::lock_guard<std::mutex> lock(g_clock.mutex);
+        if (g_clock.mode != ZRT_CLOCK_STEP && g_clock.mode != ZRT_CLOCK_AUDIO) {
+            if (late)
+                *late = 0;
+            return;
+        }
+    }
     clock_wait_fields(1, late, false);
 }
