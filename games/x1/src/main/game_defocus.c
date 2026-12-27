@@ -263,7 +263,10 @@ static int defocus_last(ZrFrame *frame) {
  */
 static int defocus_source(ZrFrame *frame, int type) {
     switch (type) {
-    case DEFOCUS_SOURCE_TARGET: zr_target_capture(frame, X1_FRAME_CAPTURE_SCREEN_WORK); return X1_FRAME_CAPTURE_SCREEN_WORK;
+    case DEFOCUS_SOURCE_TARGET:
+        /* Only the draw that asks for it reads it. */
+        zr_target_capture_for_frame(frame, X1_FRAME_CAPTURE_SCREEN_WORK);
+        return X1_FRAME_CAPTURE_SCREEN_WORK;
     case DEFOCUS_SOURCE_DISPLAY: return defocus_last(frame);
     case DEFOCUS_SOURCE_FLIP:
         /* Between two logic frames, the frame before written back reads as source 1 does. */

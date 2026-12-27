@@ -225,7 +225,8 @@ void display_faster_drawing(const DisplayOptions &options) {
     /* The ways of 0.4.3-android12, each with a switch of its own for measuring, which keeps the last word. They are looked
      * up once, at the first picture. */
     if (options.faster_drawing && !zcfg_get_bool(options.faster_drawing))
-        for (const char *way : {"ZOHAR_SHADOW_MARKS", "ZOHAR_STRIP_ROWS", "ZOHAR_VERTEX_FOURS", "ZOHAR_MORE_PLAIN", "ZOHAR_LATE_AT_ONCE"})
+        for (const char *way : {"ZOHAR_SHADOW_MARKS", "ZOHAR_STRIP_ROWS", "ZOHAR_VERTEX_FOURS", "ZOHAR_MORE_PLAIN", "ZOHAR_LATE_AT_ONCE",
+                                "ZOHAR_SOFT_LAYERS"})
             setenv(way, "0", 0);
 #else
     (void)options;

@@ -1591,6 +1591,14 @@ target_include_directories(test_zr_services PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
 add_test(NAME test_zr_services_default COMMAND test_zr_services ${CMAKE_CURRENT_BINARY_DIR} default)
 set_tests_properties(test_zr_services_default PROPERTIES SKIP_RETURN_CODE 77 LABELS gpu)
 
+# Soft copies of the picture over itself, one by one and together (ZOHAR_SOFT_LAYERS).
+add_executable(test_zr_soft_layers test_zr_soft_layers.cpp)
+target_link_libraries(test_zr_soft_layers PRIVATE zohar_base zohar_warnings)
+target_include_directories(test_zr_soft_layers PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+add_test(NAME test_zr_soft_layers COMMAND test_zr_soft_layers ${CMAKE_CURRENT_BINARY_DIR} default)
+set_tests_properties(test_zr_soft_layers PROPERTIES SKIP_RETURN_CODE 77 LABELS gpu)
+zohar_phone_test(test_zr_soft_layers ${CMAKE_CURRENT_BINARY_DIR} default)
+
 # The debug views of the picture: a known picture in every view, read back, and their actions.
 add_executable(test_zr_views test_zr_views.cpp)
 target_link_libraries(test_zr_views PRIVATE zohar_base zohar_warnings)

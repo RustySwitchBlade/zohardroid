@@ -162,6 +162,9 @@ struct State {
     /* Format-converting copy. */
     bool copy_format_tried[2] = {};
     ZrGpuImageProgram *copy_format_prog[2] = {};
+    bool soft_layers_tried = false;
+    ZrGpuImageProgram *soft_layers_prog = nullptr;
+    ZrGpuTexture *soft_copy = nullptr; /* the target's second picture, in turn with it */
     /* Tone mapping program (AgX / ACES). */
     bool tonemap_tried[2] = {};
     ZrGpuImageProgram *tonemap_prog[2] = {};
@@ -266,6 +269,7 @@ void destroy(ZrGpuDevice *gpu, State *s) {
     free_texture(gpu, s->area_part);
     free_texture(gpu, s->smaa_area);
     free_texture(gpu, s->smaa_search);
+    free_texture(gpu, s->soft_copy);
     for (ZrGpuImageCompute *c :
          {s->cs_occ_depth_pyramid, s->cs_occ_main, s->cs_occ_resolve, s->cs_occ_factor, s->cs_glow_down,
           s->cs_glow_down_1t, s->cs_glow_spread, s->cs_glow_bloom_upsample, s->cs_glow_light_combine})
@@ -273,7 +277,8 @@ void destroy(ZrGpuDevice *gpu, State *s) {
     for (ZrGpuImageProgram *p : {s->occ_depth, s->occ_reduce, s->occ_main, s->occ_resolve, s->occ_factor,
                                  s->light_depth, s->light_reduce, s->light_main, s->light_resolve, s->light_factor,
                                  s->glow_down, s->glow_spread, s->glow_bloom_upsample, s->glow_light_combine,
-                                 s->downsample_rgba8, s->area, s->smaa_edges, s->smaa_weights, s->taa_resolve})
+                                 s->downsample_rgba8, s->area, s->smaa_edges, s->smaa_weights, s->taa_resolve,
+                                 s->soft_layers_prog})
         zr_gpu_image_program_destroy(gpu, p);
     for (int f = 0; f < 2; f++) {
         for (ZrGpuImageProgram *p : {s->occ_apply[f], s->light_apply[f], s->glow_apply[f], s->glow_apply_fast[f], s->glow_light[f],
@@ -544,6 +549,14 @@ void ensure_copy_format_program(ZrGpuDevice *gpu, State *s, int to_fmt) {
     }
 }
 
+void ensure_soft_layers_program(ZrGpuDevice *gpu, State *s) {
+    if (!s->soft_layers_tried) {
+        s->soft_layers_tried = true;
+        s->soft_layers_prog = make_program(gpu, "soft_layers", ZR_GPU_FORMAT_RGBA16F, ZR_GPU_IMAGE_REPLACE,
+                                           {ZR_GPU_IMAGE_UNFILTERED, ZR_GPU_IMAGE_DEPTH}, ZR_GPU_TIMED_FLAT);
+    }
+}
+
 void ensure_downsample_program(ZrGpuDevice *gpu, State *s) {
     if (!s->downsample_tried) {
         s->downsample_tried = true;
@@ -582,6 +595,8 @@ int prepare(ZrGpuDevice *gpu, State *s, const WarmOptions &opt, bool (*between)(
         !step([&] { ensure_tonemap_program(gpu, s, opt.target_format); }))
         return zr_gpu_image_program_count(gpu) - start;
     if (opt.area && !step([&] { ensure_area_program(gpu, s); }))
+        return zr_gpu_image_program_count(gpu) - start;
+    if (opt.soft_layers && !step([&] { ensure_soft_layers_program(gpu, s); }))
         return zr_gpu_image_program_count(gpu) - start;
     if (opt.helpers) {
         if (!step([&] {
@@ -1414,6 +1429,56 @@ bool tonemap(ZrGpuDevice *gpu, State *s, const TonemapInputs &in) {
     }
     zr_gpu_copy(gpu, in.target, copy);
     return zr_gpu_image_pass(gpu, s->tonemap_prog[fmt_idx], in.target, &copy, p, sizeof(p));
+}
+
+bool soft_layers_ready(ZrGpuDevice *gpu, State *s, ZrGpuTexture *target) {
+    if (!gpu || !s || !target || zr_gpu_texture_format(target) != ZR_GPU_FORMAT_RGBA16F)
+        return false;
+    ensure_soft_layers_program(gpu, s);
+    int width = 0, height = 0;
+    zr_gpu_texture_size(target, &width, &height);
+    return s->soft_layers_prog && sized_copy(gpu, s->soft_copy, width, height, ZR_GPU_FORMAT_RGBA16F) != nullptr;
+}
+
+bool soft_layers(ZrGpuDevice *gpu, State *s, ZrGpuTexture **target_swap, ZrGpuTexture *depth, const SoftLayer *layers,
+                 int count, float alpha) {
+    if (!target_swap || !depth || !layers || count < 2 || count > kSoftLayers ||
+        !soft_layers_ready(gpu, s, *target_swap))
+        return false;
+    int width = 0, height = 0, space_width = 0, space_height = 0;
+    zr_gpu_texture_size(*target_swap, &width, &height);
+    zr_gpu_texture_space(*target_swap, &space_width, &space_height);
+    zr_gpu_texture_set_space(s->soft_copy, space_width, space_height);
+    float p[14][4] = {};
+    p[0][0] = static_cast<float>(width - 1);
+    p[0][1] = static_cast<float>(height - 1);
+    p[3][0] = alpha;
+    for (int i = 0; i < count; i++) {
+        const SoftLayer &layer = layers[i];
+        /* The step of a 24-bit depth texture that the draw's own depth, layer.depth / 2^24, falls on. Compared as such:
+         * near the camera a float has no room for half a step. */
+        p[4 + i / 4][i % 4] = static_cast<float>(std::round(layer.depth / 16777216.0 * 16777215.0));
+        p[6 + i / 4][i % 4] = static_cast<float>(layer.x0);
+        p[8 + i / 4][i % 4] = static_cast<float>(layer.x1);
+        p[10 + i / 4][i % 4] = static_cast<float>(layer.y0);
+        p[12 + i / 4][i % 4] = static_cast<float>(layer.y1);
+    }
+    for (int i = 0; i < count; i += 2) {
+        p[0][2] = i == 0 ? 1.0f : 0.0f;
+        p[0][3] = i + 2 >= count ? 1.0f : 0.0f;
+        for (int k = 0; k < 2; k++) {
+            const bool there = i + k < count;
+            p[1 + k][0] = there ? static_cast<float>(layers[i + k].across) : 0.0f;
+            p[1 + k][1] = there ? static_cast<float>(layers[i + k].down) : 0.0f;
+            p[1 + k][2] = there ? layers[i + k].part : 0.0f;
+            p[1 + k][3] = there ? static_cast<float>(1 << (i + k)) : 0.0f;
+        }
+        ZrGpuTexture *inputs[2] = {*target_swap, depth};
+        if (!zr_gpu_image_pass(gpu, s->soft_layers_prog, s->soft_copy, inputs, p, sizeof(p)))
+            return i != 0;
+        std::swap(*target_swap, s->soft_copy);
+    }
+    return true;
 }
 
 ZrGpuTexture **target_swap_scratch(ZrGpuDevice *gpu, State *s, int width, int height) {

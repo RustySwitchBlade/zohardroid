@@ -2647,3 +2647,110 @@ fn occlusion_light_apply(in: ImageOut) -> @location(0) vec4f {
     }
     return vec4f(rgb, 1.0);
 }
+
+// ---- program soft_layers
+// Two soft copies of the picture over itself in one pass (soft_layers of zr_picture.cpp). A layer mixes a copy of the
+// picture, in levels of 255 and moved by whole pixels across and by a part of a pixel down, into the pixels of its
+// rectangle whose depth lies behind it. The second layer copies what the first left, so its texels take the first layer
+// too. Which layers take a pixel is found from the depth in the first pass over a run and carried to the next as minus
+// the sum of their bits in the alpha: such a pixel ends with the layers' alpha, and any other keeps its own.
+// p[0]: the last column and row, 1 in a run's first pass, 1 in its last. p[1], p[2]: the pass's layers: across, down, the
+// part of the next row, the layer's bit. p[3].x: the alpha. p[4] to p[13], four layers a vector, eight layers: the depth
+// step behind which a layer takes a pixel, the rectangle's first and end column, its first and end row.
+@group(0) @binding(2) var soft_picture: texture_2d<f32>;
+@group(0) @binding(3) var soft_depth: texture_2d<f32>;
+
+// A color in whole levels, 0 to 255.
+fn soft_levels(color: vec3f) -> vec3f {
+    return floor(clamp(color, vec3f(0.0), vec3f(1.0)) * 255.0 + 0.5);
+}
+
+fn soft_inside(q: vec2i) -> vec2i {
+    return clamp(q, vec2i(0), vec2i(u.p[0].xy));
+}
+
+fn soft_texel(q: vec2i) -> vec3f {
+    return soft_levels(textureLoad(soft_picture, soft_inside(q), 0).rgb);
+}
+
+// The depth of a pixel in the whole steps that a 24-bit depth texture holds.
+fn soft_depth_at(q: vec2i) -> f32 {
+    return round(textureLoad(soft_depth, q, 0).r * 16777215.0);
+}
+
+fn soft_four(depth: f32, at: vec2f, k: i32) -> vec4f {
+    let takes = (vec4f(depth) < u.p[4 + k]) & (vec4f(at.x) >= u.p[6 + k]) & (vec4f(at.x) < u.p[8 + k]) &
+                (vec4f(at.y) >= u.p[10 + k]) & (vec4f(at.y) < u.p[12 + k]);
+    return select(vec4f(0.0), vec4f(1.0, 2.0, 4.0, 8.0), takes);
+}
+
+// The layers that take the pixel q, whose alpha is given, as the sum of their bits.
+fn soft_taken(q: vec2i, alpha: f32) -> u32 {
+    if (u.p[0].z < 0.5) {
+        return u32(max(-alpha, 0.0));
+    }
+    let depth = soft_depth_at(q);
+    let bits = soft_four(depth, vec2f(q), 0) + soft_four(depth, vec2f(q), 1) * 16.0;
+    return u32(dot(bits, vec4f(1.0)));
+}
+
+// Whether the pass's first layer takes the pixel q.
+fn soft_takes_first(q: vec2i, alpha: f32) -> bool {
+    if (u.p[0].z < 0.5) {
+        return (u32(max(-alpha, 0.0)) & u32(u.p[1].w)) != 0u;
+    }
+    let depth = soft_depth_at(q);
+    let at = vec2f(q);
+    return depth < u.p[4].x && at.x >= u.p[6].x && at.x < u.p[8].x && at.y >= u.p[10].x && at.y < u.p[12].x;
+}
+
+// A copy (two rows' texels in levels) mixed into a color.
+fn soft_mix(color: vec3f, a: vec3f, b: vec3f, part: f32) -> vec3f {
+    return mix(color, mix(a, b, part) * 0.00392156862745098, u.p[3].x);
+}
+
+// The pixel q as the pass's first layer leaves it, in levels.
+fn soft_first(q: vec2i) -> vec3f {
+    let own = textureLoad(soft_picture, q, 0);
+    if (!soft_takes_first(q, own.a)) {
+        return soft_levels(own.rgb);
+    }
+    let source = q + vec2i(u.p[1].xy);
+    return soft_levels(soft_mix(own.rgb, soft_texel(source), soft_texel(source + vec2i(0, 1)), u.p[1].z));
+}
+
+@fragment
+fn soft_layers(in: ImageOut) -> @location(0) vec4f {
+    let q = vec2i(floor(in.position.xy));
+    let own = textureLoad(soft_picture, q, 0);
+    let taken = soft_taken(q, own.a);
+    if (taken == 0u) {
+        return own;
+    }
+    var color = own.rgb;
+    // The upper of the first layer's two texels.
+    var upper = vec3f(0.0);
+    let first_takes = (taken & u32(u.p[1].w)) != 0u;
+    if (first_takes) {
+        let source = q + vec2i(u.p[1].xy);
+        upper = soft_texel(source);
+        color = soft_mix(color, upper, soft_texel(source + vec2i(0, 1)), u.p[1].z);
+    }
+    if ((taken & u32(u.p[2].w)) != 0u) {
+        let above = q + vec2i(u.p[2].xy);
+        let below = above + vec2i(0, 1);
+        if (all(below == q) && above.y >= 0 && first_takes) {
+            // The usual pair: the pixel above and the pixel itself. The lower texel of the pixel above is this pixel's
+            // upper one.
+            let over = textureLoad(soft_picture, above, 0);
+            var a = over.rgb;
+            if (soft_takes_first(above, over.a)) {
+                a = soft_mix(a, soft_texel(above + vec2i(u.p[1].xy)), upper, u.p[1].z);
+            }
+            color = soft_mix(color, soft_levels(a), soft_levels(color), u.p[2].z);
+        } else {
+            color = soft_mix(color, soft_first(soft_inside(above)), soft_first(soft_inside(below)), u.p[2].z);
+        }
+    }
+    return vec4f(color, select(-f32(taken), u.p[3].x, u.p[0].w > 0.5));
+}

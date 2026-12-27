@@ -75,6 +75,7 @@ struct WarmOptions {
     int tone_mapping = ZR_TONE_MAPPING_CLASSIC;
     bool area = false;
     bool helpers = true; /* copy_format, glow_copies, downsample_rgba8 */
+    bool soft_layers = false;
 };
 /* Precompiles the image/compute programs needed for opt without allocating full-size targets.
  * Calls between(user) after each newly built group when provided, stopping early if it returns
@@ -173,6 +174,24 @@ struct TonemapInputs {
     ZrGpuTexture **target_swap = nullptr;
 };
 bool tonemap(ZrGpuDevice *gpu, State *state, const TonemapInputs &in);
+
+/* A soft copy of the picture over itself: the pixels of the rectangle (x0, y0 up to x1, y1) whose depth lies behind
+ * depth take alpha of the picture as it is then, in whole levels, moved by across and down pixels and by part of the
+ * way to the next row. */
+struct SoftLayer {
+    int across = 0, down = 0;
+    float part = 0.0f;
+    int x0 = 0, y0 = 0, x1 = 0, y1 = 0;
+    float depth = 0.0f; /* 0 to 2^24 */
+};
+enum { kSoftLayers = 8 };
+/* Whether soft_layers can run: makes its program and the second picture that it draws into. */
+bool soft_layers_ready(ZrGpuDevice *gpu, State *state, ZrGpuTexture *target);
+/* Records passes that lay count soft copies (2 to kSoftLayers) of one alpha over the target in turn, two in each,
+ * instead of a copy of the picture and a draw for each. An odd number of passes leaves the result in the state's second
+ * picture, which takes the target's place in *target_swap. */
+bool soft_layers(ZrGpuDevice *gpu, State *state, ZrGpuTexture **target_swap, ZrGpuTexture *depth, const SoftLayer *layers,
+                 int count, float alpha);
 /* Ensures state's full-res RGBA16F copy texture matches width x height (with STORAGE usage) and
  * returns a pointer to its slot so zr_cinema can write directly into it and swap with the target
  * zero-copy without allocating a second 4K scratch texture. */

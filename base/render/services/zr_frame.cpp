@@ -1633,6 +1633,93 @@ void find_dead_captures(const std::vector<Cmd> &commands, std::vector<uint8_t> &
     }
 }
 
+/* Whether soft copies of the picture that follow one another are laid over it together (zr_picture::soft_layers). */
+bool joins_soft_layers() {
+    static const bool wanted = zr_phone_way("ZOHAR_SOFT_LAYERS");
+    return wanted;
+}
+
+/* Whether a draw is a soft copy of the picture over itself: the capture in slot, one texel a pixel, moved by whole pixels
+ * across and by less than two rows' distance from whole rows down, mixed in with one alpha behind one depth. The layers
+ * of Episode I's defocus effects are such (DefocusMainType01). */
+bool soft_layer_of(const Cmd &cmd, const std::vector<ZrGpuVertex> &vertices, int slot, int width, int height,
+                   zr_picture::SoftLayer *layer, float *alpha) {
+    const ZrGpuPipelineDesc &d = cmd.desc;
+    const ZrGpuDrawParams &p = cmd.params;
+    if (cmd.type != CmdType::Draw || cmd.texture.kind != ZR_TEXTURE_CAPTURE || cmd.texture.slot != slot ||
+        cmd.texture2.kind != ZR_TEXTURE_NONE || cmd.count != 6 || cmd.indexed || cmd.card || cmd.scene || cmd.page ||
+        static_cast<size_t>(cmd.first) + 6 > vertices.size() ||
+        cmd.sampler != (ZR_SAMPLER_LINEAR | ZR_SAMPLER_CLAMP_U | ZR_SAMPLER_CLAMP_V))
+        return false;
+    /* The description of the plain mix by the vertices' alpha, everything else left at rest. */
+    ZrGpuPipelineDesc plain = {};
+    plain.topology = d.topology;
+    plain.blend_enable = 1;
+    plain.blend_a = ZR_SEL_CS;
+    plain.blend_b = ZR_SEL_CD;
+    plain.blend_c = ZR_SEL_AS;
+    plain.blend_d = ZR_SEL_CD;
+    plain.color_mask = ZR_COLOR_MASK_RGB | ZR_COLOR_MASK_ALPHA;
+    plain.has_depth = 1;
+    plain.depth_test = ZR_DEPTH_GREATER;
+    if (d.topology != ZR_TOPOLOGY_TRIANGLES || !same_bytes(d, plain))
+        return false;
+    if (p.tfx != ZR_TFX_MODULATE || p.tcc != 0 || p.alpha_test != ZR_ATEST_ALWAYS || p.alpha_test_invert != 0 ||
+        p.premultiply != ZR_PREMULTIPLY_NONE || p.integer_color != 0 || p.fog_enable != 0 || p.scissor_enable != 0 ||
+        p.luma_weights[0] != 0 || p.luma_weights[1] != 0 || p.luma_weights[2] != 0 || p.sample_filter != 0 ||
+        p.lighting != 0)
+        return false;
+    const ZrGpuVertex *v = vertices.data() + cmd.first;
+    const ZrGpuVertex &a = v[0], &b = v[5];
+    for (int i = 0; i < 6; i++) {
+        /* The corners in zr_2d_sprite's order: 0 1 2, 2 1 3. */
+        const bool right = i == 1 || i == 4 || i == 5, low = i == 2 || i == 3 || i == 5;
+        if (v[i].x != (right ? b.x : a.x) || v[i].u != (right ? b.u : a.u) || v[i].y != (low ? b.y : a.y) ||
+            v[i].v != (low ? b.v : a.v) || v[i].z != a.z || v[i].q != 1.0f || v[i].r != 128 || v[i].g != 128 ||
+            v[i].b != 128 || v[i].a != a.a)
+            return false;
+    }
+    if (a.a == 0 || a.a > 128 || !(a.z >= 1.0f && a.z <= 16777215.0f) || !(a.x < b.x && a.y < b.y))
+        return false;
+    /* A pixel n takes the texel n + move of each direction (the device puts the point x of the drawing space on
+     * x + 0.5 of the target). */
+    const double texels_x = (static_cast<double>(b.u) - a.u) * width, texels_y = (static_cast<double>(b.v) - a.v) * height;
+    if (std::fabs(texels_x - (b.x - a.x)) > 1e-3 || std::fabs(texels_y - (b.y - a.y)) > 1e-3)
+        return false;
+    const double move_x = static_cast<double>(a.u) * width - a.x - 0.5, move_y = static_cast<double>(a.v) * height - a.y - 0.5;
+    const double across = std::round(move_x), down = std::floor(move_y + 1.0 / 512.0);
+    if (std::fabs(move_x - across) > 1.0 / 512.0 || std::fabs(across) > 64.0 || std::fabs(down) > 64.0)
+        return false;
+    layer->across = static_cast<int>(across);
+    layer->down = static_cast<int>(down);
+    layer->part = static_cast<float>(std::max(0.0, move_y - down));
+    layer->x0 = static_cast<int>(std::ceil(a.x));
+    layer->x1 = static_cast<int>(std::ceil(b.x));
+    layer->y0 = static_cast<int>(std::ceil(a.y));
+    layer->y1 = static_cast<int>(std::ceil(b.y));
+    layer->depth = a.z;
+    *alpha = static_cast<float>(a.a) / 128.0f;
+    return true;
+}
+
+/* Whether the frame, or one after it, still reads a capture slot from a command on, before it is replaced. frame_only:
+ * the slot's picture was made for its frame alone. */
+bool slot_read_later(const std::vector<Cmd> &commands, size_t from, int slot, bool frame_only) {
+    for (size_t i = from; i < commands.size(); i++) {
+        const Cmd &c = commands[i];
+        if (c.type == CmdType::Draw && ((c.texture.kind == ZR_TEXTURE_CAPTURE && c.texture.slot == slot) ||
+                                        (c.texture2.kind == ZR_TEXTURE_CAPTURE && c.texture2.slot == slot)))
+            return true;
+        if ((c.type == CmdType::PageBegin || c.type == CmdType::Glow || c.type == CmdType::Copies) && c.slot == slot)
+            return true;
+        if (c.type == CmdType::Downsample && c.from_slot == slot)
+            return true;
+        if ((c.type == CmdType::Downsample || (c.type == CmdType::Capture && !c.partial)) && c.slot == slot)
+            return false;
+    }
+    return !frame_only;
+}
+
 /* The bytes of an image's pixels with its smaller levels. */
 size_t image_bytes(const ZrImage *image) {
     size_t bytes = 0;
@@ -2223,9 +2310,11 @@ void ZrContext::execute(ZrFrame *frame) {
             if (empty_repeat && (ff_skipped_drawn || (last != 0 && now >= last && now - last < 50000000ull))) {
                 skip_draw = true;
             } else if (last != 0 && now >= last && now - last < effective_interval) {
+                /* A capture for its frame alone is missed by no later one. Soft layers that are joined never make its
+                 * slot, and every frame of theirs would be drawn. */
                 bool uninitialized_capture = false;
                 for (const Cmd &c : frame->commands) {
-                    if (c.type == CmdType::Capture && c.slot >= 0 && c.slot < ZR_CAPTURE_SLOTS &&
+                    if (c.type == CmdType::Capture && !c.frame_only && c.slot >= 0 && c.slot < ZR_CAPTURE_SLOTS &&
                         !captures[c.slot] && deferred_capture_slot != c.slot) {
                         uninitialized_capture = true;
                         break;
@@ -3027,6 +3116,41 @@ void ZrContext::execute(ZrFrame *frame) {
         run_cinema();
         run_tonemap();
     };
+    /* The soft copies of the picture that begin at a command, each a capture of the target and the draw that reads it,
+     * laid over the target together. Returns how many commands that took, 0 for none: then each is done on its own. */
+    auto join_soft_layers = [&](size_t first) -> size_t {
+        if (!joins_soft_layers() || kept || page_color || aux_failed || hdr_active || output_set > 0 ||
+            pass_color != target || pass_depth != depth || target_width != space_width ||
+            target_height != ZR_GAME_HEIGHT)
+            return 0;
+        const std::vector<Cmd> &all = frame->commands;
+        zr_picture::SoftLayer layers[zr_picture::kSoftLayers];
+        float alpha = 0.0f;
+        int count = 0;
+        size_t next = first;
+        while (count < zr_picture::kSoftLayers && next + 1 < all.size()) {
+            const Cmd &taken = all[next];
+            float own = 0.0f;
+            if (taken.type != CmdType::Capture || taken.partial || taken.page || taken.slot != all[first].slot ||
+                !soft_layer_of(all[next + 1], frame->vertices, taken.slot, target_width, target_height, &layers[count],
+                               &own) ||
+                (count > 0 && own != alpha))
+                break;
+            alpha = own;
+            count++;
+            next += 2;
+        }
+        const auto within = [&](size_t at) { return at != SIZE_MAX && at > first && at < next; };
+        if (count < 2 || within(post_before) || (zprepass_next < zprepass_epochs.size() && zprepass_epochs[zprepass_next].start < next) ||
+            slot_read_later(all, next, all[first].slot, all[next - 2].frame_only))
+            return 0;
+        if (!picture_state)
+            picture_state = zr_picture::create();
+        if (!zr_picture::soft_layers(gpu, picture_state, &targets[target_index], depth, layers, count, alpha))
+            return 0;
+        target = pass_color = targets[target_index];
+        return next - first;
+    };
     /* The frame's extra outputs start cleared: a pixel no draw of the frame writes has no motion. */
     clear.clear_outputs = true;
     pass_begin(&clear, 0);
@@ -3469,6 +3593,11 @@ void ZrContext::execute(ZrFrame *frame) {
              * copies nothing and does not split the open render pass. A trailing full-target
              * capture at the end of the frame (such as X2/X3 SHOWN) is deferred to the next frame
              * and only copied if the next frame reads it or does not overwrite it. */
+            if (const size_t joined = join_soft_layers(command)) {
+                command += joined - 1;
+                pass_begin(nullptr, command + 1);
+                break;
+            }
             if (!dead_captures[command]) {
                 if (!kept && !cmd.page && !cmd.frame_only && !cmd.partial && !page_color && !aux_failed &&
                     command + 1 == frame->commands.size()) {
@@ -6263,6 +6392,7 @@ int warm_context_programs(ZrContext *c, bool reflections, bool glow, bool (*betw
         popt.tone_mapping = picture.tone_mapping;
         popt.area = area_active;
         popt.helpers = true;
+        popt.soft_layers = joins_soft_layers() && c->target_width == c->space_width && c->target_height == ZR_GAME_HEIGHT;
         if (cinema_active && !c->cinema_state)
             c->cinema_state = zr_cinema::create();
         if (bounce_active && !c->bounce_state)

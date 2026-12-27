@@ -25,6 +25,10 @@ What this fork adds to the original:
 - *Steady 60 fps*, a setting that is off by default. It runs the game at 60 fps and, at higher resolutions such as 1080p, lowers the resolution when your phone can't keep up.
 - *Report a problem*, which fills in a bug report with your phone's details and lets you read it before anything is sent
 
+New in 0.4.3-android13:
+
+- The slowest places I had found on the Umidigi A3S now run at about 30 pictures a second, too. They had 17 to 25 with android12, and 4 to 10 before that where I measured it. They are the places of Episode I where the distance is blurred. The picture looks the same: no color is more than one step of 255 off. **Settings > Graphics > Faster drawing** turns this off as well.
+
 New in 0.4.3-android12:
 
 - Much faster on slow phones. On an Umidigi A3S (2 GB of memory), most scenes and battles of Episode I that I tried now run at about 30 pictures a second, the game's own speed. The ones I measured before this version had 8 to 14. The heaviest places I found are still below that: 16 to 23, up from 4 to 10. The picture is the same but for a few pixels. If something looks wrong or the game crashes, you can turn it off: **Settings > Graphics > Faster drawing**.
