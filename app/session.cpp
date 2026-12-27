@@ -865,6 +865,34 @@ void window_held(void *user, bool held) {
     zlog_write(s->log, ZLOG_INFO, "the game goes on");
 }
 
+/* The renderer takes the surface that Android gave the window when the program came back to the front. When it was
+ * left again since, the next return gives it one. */
+void take_new_surface(Session *s) {
+    if (!zp_surface_hold(false))
+        return;
+    ZpNativeHandle native = {};
+    int width = 0, height = 0;
+    zp_window_get_drawable(s->window, &width, &height, nullptr);
+    if (zp_window_native_handle(s->window, &native) != Z_OK ||
+        !zr_context_set_window(s->render, &native, width, height))
+        zlog_write(s->log, ZLOG_ERROR, "the window's surface did not come back: the game goes on without a picture");
+    zp_surface_release();
+}
+
+/* zp_set_surface_callback while the draw programs are compiled at the start, which takes some phones a minute:
+ * nothing is played yet, so only the surface is let go of and taken again. */
+void surface_changed_while_loading(void *user, bool present) {
+    Session *s = static_cast<Session *>(user);
+    if (!s->render)
+        return;
+    zlog_write(s->log, ZLOG_INFO, present ? "the program is in front again while it loads"
+                                          : "the program leaves the front: it goes on loading");
+    if (present)
+        take_new_surface(s);
+    else
+        zr_context_set_window(s->render, nullptr, 0, 0);
+}
+
 /* zp_set_surface_callback: Android takes the window's surface away while the program is not in front,
  * and holds this thread until it is back. The renderer lets go of the surface before it goes and takes
  * the window's new one afterwards. In between the game stands still as during a hold of the window:
@@ -890,12 +918,7 @@ void surface_changed(void *user, bool present) {
         zr_context_set_window(s->render, nullptr, 0, 0);
         return;
     }
-    ZpNativeHandle native = {};
-    int width = 0, height = 0;
-    zp_window_get_drawable(s->window, &width, &height, nullptr);
-    if (zp_window_native_handle(s->window, &native) != Z_OK ||
-        !zr_context_set_window(s->render, &native, width, height))
-        zlog_write(s->log, ZLOG_ERROR, "the window's surface did not come back: the game goes on without a picture");
+    take_new_surface(s);
     if (!s->pause_loop)
         za_dev_pause_outputs(false);
     detectors_pause(false, nullptr);
@@ -1806,10 +1829,12 @@ int app_run_session(const AppArgs &args) {
         report_start_failure(args, "session.start.no_window", true, s.log);
         return Z_EXIT_ERROR;
     }
+    /* A player who left already is waited for: the renderer is made for a window with a surface. */
+    const bool surface_held = zp_surface_hold(true);
     int drawable_w = 0, drawable_h = 0;
     zp_window_get_drawable(s.window, &drawable_w, &drawable_h, nullptr);
     ZpNativeHandle native = {};
-    bool has_surface = zp_window_native_handle(s.window, &native) == Z_OK;
+    bool has_surface = surface_held && zp_window_native_handle(s.window, &native) == Z_OK;
     ZrContextDesc render_desc = {};
     render_desc.window = has_surface ? &native : nullptr;
     render_desc.window_width = drawable_w;
@@ -1832,6 +1857,8 @@ int app_run_session(const AppArgs &args) {
         render_desc.backend = ZR_GPU_BACKEND_DEFAULT;
         s.render = zr_context_create(&render_desc);
     }
+    if (surface_held)
+        zp_surface_release();
     if (!s.render) {
         const std::string english = ui_gpu_failure_text(true);
         zlog_write(s.log, ZLOG_ERROR, "%s", english.c_str());
@@ -2047,11 +2074,16 @@ int app_run_session(const AppArgs &args) {
         ui.title = show_progress ? zstr_get("session.compiling_shaders") : "";
         if (show_progress)
             zp_window_get_drawable(s.window, &ui.width, &ui.height, nullptr);
+        /* No thread of the game draws yet, so the surface may go between two programs. Without this the progress is
+         * drawn on a surface that Android has taken away since. */
+        if (s.window)
+            zp_set_surface_callback(surface_changed_while_loading, &s);
         zr_context_warm_programs(
             s.render, (game->picture_additions & ZGAME_PICTURE_REFLECTIONS) != 0,
             (game->picture_additions & ZGAME_PICTURE_GLOW) != 0,
             [](int done, int total, void *user) -> bool {
                 WarmUi *u = static_cast<WarmUi *>(user);
+                zp_follow_surface();
                 if (zp_quit_waiting())
                     return false;
                 if (!u->show || total <= 0)

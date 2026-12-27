@@ -222,13 +222,27 @@ bool zp_low_memory(void);
 
 /* For a system that takes the surface of the window away while the program is not in front and gives it
  * another when it returns (Android). The callback is called on the thread of the window, from inside
- * zp_poll_event, zp_wait_event or zp_quit_waiting: with present false before the surface goes, when
+ * zp_poll_event, zp_wait_event or zp_follow_surface: with present false before the surface goes, when
  * whatever draws on it must have let go of it by the time the callback returns, and with present true
  * once zp_window_native_handle gives the new one. After the first call the system holds the thread of
  * the window in the call that took the events until the program is in front again. Never called on a
  * system whose windows keep their surface. Null ends it. */
 typedef void (*ZpSurfaceFn)(void *user, bool present);
 void zp_set_surface_callback(ZpSurfaceFn fn, void *user);
+/* For long work at the start, before the program takes events in turns: has the callback above called if the
+ * surface went or came back. Unlike the calls that take events it does not hold the thread, so the work goes on
+ * while the program is not in front. The events themselves stay for zp_poll_event. Only while nothing else draws.
+ * Does nothing on a system whose windows keep their surface. */
+void zp_follow_surface(void);
+/* Holds the window's surface for work that uses it in several steps: from zp_window_native_handle until the
+ * graphics library has made its own surface of it, and while it sets that up. A system that takes the surface away
+ * (Android) does so at once when the player leaves, in the middle of the work too; it waits for zp_surface_release,
+ * though not longer than it takes such a program for one that hangs. False when the surface is gone: then nothing
+ * is held, and the handle must not be used. With wait, which only the thread of the window may ask for, a program
+ * that is not in front waits here until it is, and false means that it is asked to quit. Any thread may hold it, one
+ * at a time, and one that holds it may do so again. Always true on a system whose windows keep their surface. */
+bool zp_surface_hold(bool wait);
+void zp_surface_release(void);
 /* Sleeps until an event of the platform is waiting or the time has gone by, without taking the
  * event (zp_poll_event takes it). Returns 1 when an event is waiting. */
 int zp_wait_event(uint64_t timeout_ns);

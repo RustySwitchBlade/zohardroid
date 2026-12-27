@@ -153,7 +153,8 @@ void keeping(const std::string &folder) {
 
 void crashes(const std::string &folder) {
     const std::vector<uint8_t> zip = package(kMeta, {{"vulkan.test.so", library()}});
-    const auto end = [](int how) { return ZTrialEnd{how, static_cast<int64_t>(std::time(nullptr))}; };
+    /* An hour from now, so that every start noted below came before it, on a slow disk too. */
+    const auto end = [](int how) { return ZTrialEnd{how, static_cast<int64_t>(std::time(nullptr)) + 3600}; };
     const ZTrialEnd crash = end(ZTRIAL_END_CRASH), other = end(ZTRIAL_END_OTHER);
     GpuDriver d;
     std::string gone;

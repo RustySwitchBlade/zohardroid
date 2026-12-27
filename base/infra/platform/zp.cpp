@@ -38,6 +38,9 @@
 #endif
 #if defined(__ANDROID__)
 #include <jni.h>
+
+#include <atomic>
+#include <chrono>
 #endif
 
 struct ZpWindow {
@@ -74,16 +77,47 @@ struct State {
     /* zp_set_surface_callback */
     ZpSurfaceFn surface_fn = nullptr;
     void *surface_user = nullptr;
+    bool surface_away = false; /* the program is not in front: taking the system's events would hold the thread */
 };
 
 State g;
+
+#if defined(__ANDROID__)
+/* The window's surface between the activity's thread, which gives and takes it (ZoharSurface), and the program's. */
+struct Surface {
+    std::recursive_timed_mutex lock;
+    int depth = 0; /* of the thread that holds it, under the lock */
+    std::atomic<bool> gone{false};
+    std::atomic<uint32_t> number{0}; /* of the surface that is there */
+    std::atomic<uint32_t> taken{0};  /* of the one the program knows of */
+};
+
+Surface g_surface;
+/* The system asks the player to end a program whose activity does not answer for 5 seconds. */
+constexpr std::chrono::milliseconds kLongestSurfaceWait(4000);
+
+/* The library takes the notices of surface_watch in calls of its own too, some before there is a callback. The program
+ * then goes on with a surface that is gone while the window has a new one: it hears of both here. */
+void surface_catch_up() {
+    if (!g.surface_fn || g.surface_away || g_surface.gone || g_surface.taken == g_surface.number)
+        return;
+    g_surface.taken = g_surface.number.load();
+    g.surface_fn(g.surface_user, false);
+    g.surface_fn(g.surface_user, true);
+}
+#endif
 
 /* Sees the library's notice that the program leaves the front or is back there, as it is made: the
  * library holds the thread once the first is queued, so the surface is let go of from in here. */
 bool SDLCALL surface_watch(void *, SDL_Event *e) {
     if (!g.surface_fn || (e->type != SDL_EVENT_DID_ENTER_BACKGROUND && e->type != SDL_EVENT_DID_ENTER_FOREGROUND))
         return true;
-    g.surface_fn(g.surface_user, e->type == SDL_EVENT_DID_ENTER_FOREGROUND);
+    g.surface_away = e->type == SDL_EVENT_DID_ENTER_BACKGROUND;
+#if defined(__ANDROID__)
+    if (!g.surface_away)
+        g_surface.taken = g_surface.number.load();
+#endif
+    g.surface_fn(g.surface_user, !g.surface_away);
     return true;
 }
 
@@ -691,6 +725,7 @@ int zp_window_native_handle(ZpWindow *w, ZpNativeHandle *out) {
 #elif defined(SDL_PLATFORM_ANDROID)
     /* The system's window, which Android takes away while the program is in the background and gives
      * anew when it comes back: the handle is that of the present one. */
+    g_surface.taken = g_surface.number.load();
     SDL_PropertiesID props = SDL_GetWindowProperties(w->window);
     out->a = SDL_GetPointerProperty(props, SDL_PROP_WINDOW_ANDROID_WINDOW_POINTER, nullptr);
     if (out->a) {
@@ -980,6 +1015,59 @@ void zp_set_window_redraw_callback(ZpWindow *w, ZpWindowRedrawFn fn, void *user)
         zlog_write(log_channel(), ZLOG_WARN, "the window is not drawn while it is resized: %s", SDL_GetError());
 }
 
+#if defined(__ANDROID__)
+extern "C" JNIEXPORT void JNICALL Java_io_github_projectzohar_android_ZoharSurface_nativeSurfaceHere(JNIEnv *, jclass) {
+    g_surface.number++;
+    g_surface.gone = false;
+}
+
+/* The system destroys the surface once this has returned. */
+extern "C" JNIEXPORT void JNICALL Java_io_github_projectzohar_android_ZoharSurface_nativeSurfaceGoing(JNIEnv *,
+                                                                                                      jclass) {
+    g_surface.gone = true;
+    if (g_surface.lock.try_lock_for(kLongestSurfaceWait))
+        g_surface.lock.unlock();
+    else
+        zlog_write(log_channel(), ZLOG_WARN, "the window's surface goes while the program still uses it");
+}
+
+bool zp_surface_hold(bool wait) {
+    for (;;) {
+        g_surface.lock.lock();
+        if (g_surface.depth > 0 || !g_surface.gone) {
+            g_surface.depth++;
+            return true;
+        }
+        g_surface.lock.unlock();
+        if (!wait || SDL_HasEvent(SDL_EVENT_QUIT))
+            return false;
+        SDL_PumpEvents(); /* holds the thread while the program is not in front */
+        SDL_Delay(10);
+    }
+}
+
+void zp_surface_release(void) {
+    g_surface.depth--;
+    g_surface.lock.unlock();
+}
+#else
+bool zp_surface_hold(bool) {
+    return true;
+}
+
+void zp_surface_release(void) {
+}
+#endif
+
+void zp_follow_surface(void) {
+#if defined(__ANDROID__)
+    if (g.surface_away && android_call_int("inFront", 0, 0) != 1)
+        return;
+    SDL_PumpEvents();
+    surface_catch_up();
+#endif
+}
+
 int zp_wait_event(uint64_t timeout_ns) {
     uint64_t ms = (timeout_ns + 999999) / 1000000;
     const bool waiting = SDL_WaitEventTimeout(nullptr, static_cast<Sint32>(ms > 0x7fffffff ? 0x7fffffff : ms));
@@ -1099,6 +1187,9 @@ int zp_poll_event(ZpEvent *out) {
         }
     }
     end_window_hold();
+#if defined(__ANDROID__)
+    surface_catch_up();
+#endif
     return 0;
 }
 

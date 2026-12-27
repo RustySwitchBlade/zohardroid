@@ -2681,7 +2681,15 @@ void surface_changed(void *user, bool present) {
         l->put_away = false;
         /* A game that has just ended may still hold the memory for a moment. The system's thread waits for this
          * function, so it is not tried for long, and no message can be shown here. */
-        for (int i = 0; !l->render && !start_graphics(l); i++) {
+        for (int i = 0; !l->render; i++) {
+            if (!zp_surface_hold(false)) {
+                l->put_away = true; /* it was left again: the next return makes the device */
+                return;
+            }
+            const bool made = start_graphics(l);
+            zp_surface_release();
+            if (made)
+                break;
             if (i == 4) {
                 zlog_write(l->log, ZLOG_ERROR, "%s", ui_gpu_failure_text(true).c_str());
                 l->no_graphics = l->quit = true;
@@ -2706,11 +2714,14 @@ void surface_changed(void *user, bool present) {
         zr_context_set_window(l->render, nullptr, 0, 0);
         return;
     }
+    if (!zp_surface_hold(false))
+        return; /* it was left again: the next return gives it a surface */
     ZpNativeHandle native = {};
     int w = 0, h = 0;
     zp_window_get_drawable(l->window, &w, &h, nullptr);
     if (zp_window_native_handle(l->window, &native) != Z_OK || !zr_context_set_window(l->render, &native, w, h))
         zlog_write(l->log, ZLOG_ERROR, "the window's surface did not come back");
+    zp_surface_release();
     l->width = l->height = 0; /* the next frame lays the screen out again */
 }
 
@@ -2747,7 +2758,7 @@ int wanted_window_mode(const Launcher *l) {
     return full ? ZP_BORDERLESS : ZP_WINDOWED;
 }
 
-/* The graphics device of the window. */
+/* The graphics device of the window, whose surface the caller holds (zp_surface_hold). */
 bool start_graphics(Launcher *l) {
     int w = 0, h = 0;
     zp_window_get_drawable(l->window, &w, &h, nullptr);
@@ -2821,7 +2832,15 @@ void session_ended(Launcher *l, int reason) {
     if (!l->render) {
         /* The device again, and a first frame drawn before the window shows, so that it never shows empty. */
         const uint64_t start = zp_time_ns();
-        if (!start_graphics(l)) {
+        const bool held = zp_surface_hold(true);
+        const bool made = held && start_graphics(l);
+        if (held)
+            zp_surface_release();
+        if (!held) { /* asked to quit */
+            l->quit = true;
+            return;
+        }
+        if (!made) {
             zlog_write(l->log, ZLOG_ERROR, "%s", ui_gpu_failure_text(true).c_str());
             l->quit = true;
             return;
@@ -3023,9 +3042,14 @@ int app_run_launcher(const AppArgs &args) {
     l.window = zp_window_create(&desc);
     if (!l.window)
         return Z_EXIT_ERROR;
+    /* A player who left already is waited for. */
+    if (!zp_surface_hold(true))
+        return Z_EXIT_QUIT;
     int w = 0, h = 0;
     zp_window_get_drawable(l.window, &w, &h, nullptr);
-    if (!start_graphics(&l)) {
+    const bool made = start_graphics(&l);
+    zp_surface_release();
+    if (!made) {
         const std::string english = ui_gpu_failure_text(true);
         zlog_write(l.log, ZLOG_ERROR, "%s", english.c_str());
         if (!args.hidden) {

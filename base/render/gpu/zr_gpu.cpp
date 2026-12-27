@@ -2340,8 +2340,25 @@ bool present_plain(const BlitUniform &b) {
 void configure_surface(ZrGpuDevice *d) {
     if (!d->surface || d->surface_width <= 0 || d->surface_height <= 0)
         return;
+    /* The system waits with taking the surface away until this is done. */
+    struct Hold {
+        const bool held = zp_surface_hold(false);
+        ~Hold() {
+            if (held)
+                zp_surface_release();
+        }
+    } hold;
     WGPUSurfaceCapabilities caps = WGPU_SURFACE_CAPABILITIES_INIT;
-    wgpuSurfaceGetCapabilities(d->surface, d->adapter, &caps);
+    const bool known = hold.held && wgpuSurfaceGetCapabilities(d->surface, d->adapter, &caps) == WGPUStatus_Success;
+    if (!known || caps.formatCount == 0 || caps.presentModeCount == 0) {
+        /* The surface is gone: Android takes it away before the program hears of it. Setting it up all the same is
+         * an error the graphics library ends the program for. zr_gpu_set_window or zr_gpu_resize sets it up later. */
+        zlog_write(log_channel(), ZLOG_INFO, "the window's surface is gone: nothing is shown until there is a new one");
+        if (known)
+            wgpuSurfaceCapabilitiesFreeMembers(caps);
+        d->surface_configured = false;
+        return;
+    }
     /* The game target holds display-ready values, so a format without a transfer curve is wanted.
      * When HDR / wide color is requested and offered by the surface, prefer RGBA16Float (extended
      * linear scRGB HDR), then RGB10A2Unorm (10-bit precision), falling back to 8-bit SDR. */

@@ -1640,6 +1640,15 @@ target_include_directories(test_zr_render_thread PRIVATE ${CMAKE_CURRENT_SOURCE_
 add_test(NAME test_zr_render_thread_default COMMAND test_zr_render_thread default)
 set_tests_properties(test_zr_render_thread_default PROPERTIES SKIP_RETURN_CODE 77 LABELS gpu)
 
+# The window's surface taken away under the device, and a new one.
+if(NOT WIN32 AND NOT APPLE)
+    add_executable(test_zr_surface_gone test_zr_surface_gone.cpp)
+    target_link_libraries(test_zr_surface_gone PRIVATE zohar_base zohar_warnings ${CMAKE_DL_LIBS})
+    target_include_directories(test_zr_surface_gone PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+    add_test(NAME test_zr_surface_gone COMMAND test_zr_surface_gone)
+    set_tests_properties(test_zr_surface_gone PROPERTIES SKIP_RETURN_CODE 77 LABELS gpu)
+endif()
+
 # The bytecode decoder and the script tool's listings on real volumes.
 zohar_test(test_zbc test_zbc.cpp)
 # The script panels of the overlay against a made-up script machine's inspection table.

@@ -1,6 +1,7 @@
 package io.github.projectzohar.android;
 
 import android.app.ActivityManager;
+import android.content.Context;
 import android.content.Intent;
 import android.database.Cursor;
 import android.net.Uri;
@@ -21,6 +22,7 @@ import android.view.Window;
 import android.view.WindowManager;
 
 import org.libsdl.app.SDLActivity;
+import org.libsdl.app.SDLSurface;
 
 import java.io.File;
 import java.io.FileOutputStream;
@@ -66,6 +68,11 @@ public class ZoharActivity extends SDLActivity {
     @Override
     protected String[] getLibraries() {
         return new String[] {"SDL3", "main"};
+    }
+
+    @Override
+    protected SDLSurface createSDLSurface(Context context) {
+        return new ZoharSurface(context);
     }
 
     /** What this activity was started with, and in a game session how the last one ended (ztrial.h). */
@@ -453,6 +460,11 @@ public class ZoharActivity extends SDLActivity {
             return true;
         }
         return super.dispatchKeyEvent(event);
+    }
+
+    /** Called by the native code while it loads and was left: 1 once it is in front again with a surface. */
+    public int inFront(int ignored) {
+        return mCurrentNativeState == NativeState.RESUMED ? 1 : 0;
     }
 
     /** Called by the native code once a second with the figures of the monitor on the screen. */
