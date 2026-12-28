@@ -1639,30 +1639,34 @@ static float depth_step(float depth) {
     return static_cast<float>(std::round(depth / 16777216.0 * 16777215.0));
 }
 
-bool near_blur(ZrGpuDevice *gpu, State *s, ZrGpuTexture **target_swap, ZrGpuTexture *depth, const NearBlur &blur) {
-    if (!target_swap || !depth || blur.count < 1 || blur.count > kNearCopies ||
-        zr_gpu_texture_format(*target_swap) != ZR_GPU_FORMAT_RGBA8 || !soft_layers_ready(gpu, s, *target_swap) ||
-        !s->near_blur_prog)
+bool near_blur_ready(ZrGpuDevice *gpu, State *s, ZrGpuTexture *target) {
+    return target && zr_gpu_texture_format(target) == ZR_GPU_FORMAT_RGBA8 && soft_layers_ready(gpu, s, target) && s->near_blur_prog;
+}
+
+bool near_blur(ZrGpuDevice *gpu, State *s, ZrGpuTexture **target_swap, ZrGpuTexture *depth, const NearBlur *blurs, int count) {
+    if (!target_swap || !depth || !near_blur_ready(gpu, s, *target_swap))
         return false;
     int width = 0, height = 0, space_width = 0, space_height = 0;
     zr_gpu_texture_size(*target_swap, &width, &height);
     zr_gpu_texture_space(*target_swap, &space_width, &space_height);
-    zr_gpu_texture_set_space(s->soft_copy, space_width, space_height);
-    float p[6][4] = {{static_cast<float>(width), static_cast<float>(height), depth_step(blur.depth), blur.share},
-                     {depth_step(blur.copies[0].depth), blur.alpha, static_cast<float>(blur.count), 0.0f}};
-    for (int k = 0; k < blur.count; k++) {
-        const SoftLayer &copy = blur.copies[k];
-        p[2 + k][0] = static_cast<float>(copy.across) / static_cast<float>(width);
-        p[2 + k][1] = static_cast<float>(copy.down) / static_cast<float>(height);
-        p[2 + k][2] = static_cast<float>(copy.x0);
-        p[2 + k][3] = static_cast<float>(copy.y0);
-        p[5][k] = copy.part;
+    for (int i = 0; i < count; i++) {
+        const NearBlur &blur = blurs[i];
+        zr_gpu_texture_set_space(s->soft_copy, space_width, space_height);
+        float p[4][4] = {{i + 1 < count ? depth_step(blurs[i + 1].depth) : 0.0f, blur.share, depth_step(blur.copies[0].depth),
+                          blur.alpha}};
+        for (int k = 0; k < kNearCopies; k++) {
+            const SoftLayer &copy = blur.copies[k];
+            const bool there = k < blur.count;
+            p[1 + k][0] = there ? static_cast<float>(copy.across) / static_cast<float>(width) : 0.0f;
+            p[1 + k][1] = there ? (static_cast<float>(copy.down) + copy.part) / static_cast<float>(height) : 0.0f;
+            p[1 + k][2] = static_cast<float>(there ? copy.x0 : width);
+            p[1 + k][3] = static_cast<float>(there ? copy.y0 : height);
+        }
+        ZrGpuTexture *inputs[2] = {*target_swap, depth};
+        if (!zr_gpu_image_pass(gpu, s->near_blur_prog, s->soft_copy, inputs, p, sizeof(p)))
+            return i != 0;
+        std::swap(*target_swap, s->soft_copy);
     }
-    p[5][3] = 1.0f / static_cast<float>(height);
-    ZrGpuTexture *inputs[2] = {*target_swap, depth};
-    if (!zr_gpu_image_pass(gpu, s->near_blur_prog, s->soft_copy, inputs, p, sizeof(p)))
-        return false;
-    std::swap(*target_swap, s->soft_copy);
     return true;
 }
 

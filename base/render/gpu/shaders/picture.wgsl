@@ -2715,17 +2715,23 @@ fn soft_pair(in: PairOut) -> @location(0) vec4f {
 }
 
 // ---- program near_blur
-// Episode I's blur of what is near (DefocusMainType02 and 03), in one pass. The game cuts the picture out where its depth
-// lies behind a step, black and with an alpha of 0, and lays up to three moved copies of the cut-out over the picture,
-// each through the sampler's filter and only where the filtered alpha is not 0. A copy reads two rows: where both are
-// near the sampler mixes them, and where one is cut out it counts as black.
-// p[0]: the picture's size, the depth step from which on a pixel is near, the share of a copy. p[1]: the depth step from
-// which on a pixel takes no copy, the copies' vertex alpha in parts of 128, their number. p[2] to p[4], one for each
-// copy: how far its upper row lies across and down, in parts of the picture, the first column and row it covers.
-// p[5]: the part of the lower row for each copy, and the height of a row.
+// Episode I's blur of what is near (DefocusMainType02 and 03), one pass for each depth. The game cuts the picture out where
+// its depth lies behind a step, black and with an alpha of 0, and lays up to three moved copies of the cut-out over the
+// picture, each through the sampler's filter and only where the filtered alpha is not 0. Here the picture comes with an
+// alpha of 1 where it is near and 0 elsewhere, so that one texel of the sampler tells a copy's color and how much of it is
+// cut out. Its two rows are mixed before the cut and darkened after it, which differs where they have unlike colors at the
+// edge of what is near, by their sixteenth. The places come from the vertices, so the chip reads the texels ahead: with
+// the depth looked up for each row instead, a pass took a GE8300 10 ms.
+// p[0]: the depth step from which on a pixel is near for the next pass (0: the last pass), the share of a copy, the depth
+// step from which on a pixel takes no copy, the copies' vertex alpha in parts of 128. p[1] to p[3], one for each copy: how
+// far it lies across and down in parts of the picture, the first column and row it covers (one that is not there covers
+// none).
 struct NearOut {
     @builtin(position) position: vec4f,
     @location(0) own: vec2f,
+    @location(1) first: vec2f,
+    @location(2) second: vec2f,
+    @location(3) third: vec2f,
 }
 @group(0) @binding(2) var near_picture: texture_2d<f32>;
 @group(0) @binding(3) var near_depth: texture_2d<f32>;
@@ -2737,53 +2743,31 @@ fn vs_near_blur(@builtin(vertex_index) index: u32) -> NearOut {
     var out: NearOut;
     out.position = vec4f(c.x * 2.0 - 1.0, 1.0 - c.y * 2.0, 0.0, 1.0);
     out.own = c;
+    out.first = c + u.p[1].xy;
+    out.second = c + u.p[2].xy;
+    out.third = c + u.p[3].xy;
     return out;
 }
 
-fn near_step(at: vec2f) -> f32 {
-    return round(textureSampleLevel(near_depth, near_nearest, at, 0.0).r * 16777215.0);
-}
-
-// The picture as the copy leaves it: its color, and in the last lane the alpha that the copy wrote (0: none).
-fn near_copy(held: vec4f, at: vec2f, pixel: vec2f, copy: vec4f, part: f32) -> vec4f {
-    if (pixel.x < copy.z || pixel.y < copy.w) {
-        return held;
-    }
-    let upper = at + copy.xy;
-    let lower = upper + vec2f(0.0, u.p[5].w);
-    let upper_near = near_step(upper) >= u.p[0].z;
-    let lower_near = near_step(lower) >= u.p[0].z;
-    let alpha = (select(0.0, 1.0 - part, upper_near) + select(0.0, part, lower_near)) * u.p[1].y;
-    if (alpha * 128.0 < 0.5) {
-        return held;
-    }
-    var color = vec3f(0.0);
-    if (upper_near && lower_near) {
-        color = textureSampleLevel(near_picture, linear_clamp, upper + vec2f(0.0, u.p[5].w * part), 0.0).rgb;
-    } else if (upper_near) {
-        color = textureSampleLevel(near_picture, linear_clamp, upper, 0.0).rgb * (1.0 - part);
-    } else {
-        color = textureSampleLevel(near_picture, linear_clamp, lower, 0.0).rgb * part;
-    }
-    return vec4f(mix(held.rgb, color, u.p[0].w), alpha);
+// The picture as a copy leaves it: its color, and in the last lane the part of the last copy that is not cut out.
+fn near_copy(held: vec4f, copy: vec4f, pixel: vec2f, covered: vec2f) -> vec4f {
+    let there = copy.a * u.p[0].w * 128.0 >= 0.5 && all(pixel >= covered);
+    return select(held, vec4f(mix(held.rgb, copy.rgb * copy.a, u.p[0].y), copy.a), there);
 }
 
 @fragment
 fn near_blur(in: NearOut) -> @location(0) vec4f {
     let own = textureSampleLevel(near_picture, linear_clamp, in.own, 0.0);
-    let pixel = floor(in.position.xy);
-    var held = vec4f(own.rgb, 0.0);
-    held = near_copy(held, in.own, pixel, u.p[2], u.p[5].x);
-    if (u.p[1].z > 1.5) {
-        held = near_copy(held, in.own, pixel, u.p[3], u.p[5].y);
-    }
-    if (u.p[1].z > 2.5) {
-        held = near_copy(held, in.own, pixel, u.p[4], u.p[5].z);
-    }
-    if (held.a == 0.0 || near_step(in.own) >= u.p[1].x) {
-        return own;
-    }
-    return held;
+    let first = textureSampleLevel(near_picture, linear_clamp, in.first, 0.0);
+    let second = textureSampleLevel(near_picture, linear_clamp, in.second, 0.0);
+    let third = textureSampleLevel(near_picture, linear_clamp, in.third, 0.0);
+    let depth = round(textureSampleLevel(near_depth, near_nearest, in.own, 0.0).r * 16777215.0);
+    var held = near_copy(vec4f(own.rgb, 0.0), first, in.position.xy, u.p[1].zw);
+    held = near_copy(held, second, in.position.xy, u.p[2].zw);
+    held = near_copy(held, third, in.position.xy, u.p[3].zw);
+    let color = select(held.rgb, own.rgb, depth >= u.p[0].z);
+    let last = select(1.0, held.a * u.p[0].w, held.a > 0.0);
+    return vec4f(color, select(last, select(0.0, 1.0, depth >= u.p[0].x), u.p[0].x > 0.0));
 }
 
 // ---- program near_cut

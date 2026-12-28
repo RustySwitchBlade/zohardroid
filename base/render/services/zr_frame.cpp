@@ -3308,28 +3308,48 @@ void ZrContext::execute(ZrFrame *frame) {
                    (zprepass_next < zprepass_epochs.size() && zprepass_epochs[zprepass_next].start < next);
         };
         static const bool near_wanted = zr_phone_way("ZOHAR_NEAR_BLUR");
-        zr_picture::NearBlur blur;
-        const size_t near_count =
-            near_wanted ? near_blur_of(all, first, frame->vertices, target_width, target_height, &blur) : 0;
-        if (near_count && !spans(first + near_count)) {
-            const int taken = all[first].slot, made = all[first + 3].slot;
-            const size_t next = first + near_count;
-            if (!slot_read_later(all, next, taken, all[first].frame_only) && !slot_read_later(all, next, made, true)) {
-                if (!picture_state)
-                    picture_state = zr_picture::create();
+        zr_picture::NearBlur blurs[zr_picture::kNearBlurs];
+        int near_count = 0;
+        size_t near_end = first, near_last = first;
+        while (near_wanted && near_count < zr_picture::kNearBlurs) {
+            const size_t taken = near_blur_of(all, near_end, frame->vertices, target_width, target_height, &blurs[near_count]);
+            if (!taken || all[near_end].slot != all[first].slot || all[near_end + 3].slot != all[first + 3].slot)
+                break;
+            near_last = near_end;
+            near_end += taken;
+            near_count++;
+        }
+        if (near_count && !spans(near_end)) {
+            const Cmd &whole = all[first + 1], &cut = all[first + 2], &made = all[near_last + 3];
+            if (!picture_state)
+                picture_state = zr_picture::create();
+            if (!slot_read_later(all, near_end, all[first].slot, all[near_last].frame_only) &&
+                !slot_read_later(all, near_end, made.slot, true) && zr_picture::near_blur_ready(gpu, picture_state, target)) {
                 /* The second picture is about to be drawn into: a cut-out that still waits for it is made first, unless this
                  * blur's replaces it. */
-                if (near_cut_slot != made)
+                if (near_cut_slot != made.slot && near_cut_slot >= 0) {
                     make_near_cut();
-                if (zr_picture::near_blur(gpu, picture_state, &targets[target_index], depth, blur)) {
-                    near_cut_slot = -1;
+                    pass_begin(nullptr, first);
+                }
+                near_cut_slot = -1;
+                /* The game's own two draws, into the pass that is open: the alpha is 1, and 0 behind the depth. The color
+                 * stays, which the game puts back after them. */
+                for (const Cmd *mark : {&whole, &cut}) {
+                    ZrGpuPipelineDesc desc = mark->desc;
+                    desc.color_mask = ZR_COLOR_MASK_ALPHA;
+                    desc.color_format = zr_gpu_texture_format(pass_color) == ZR_GPU_FORMAT_RGBA16F ? 1 : 0;
+                    ZrGpuDrawParams params = mark->params;
+                    zr_gpu_draw(gpu, zr_gpu_pipeline_get(gpu, &desc), nullptr, mark->sampler, base + mark->first, mark->count, &params);
+                }
+                last_known = false;
+                if (zr_picture::near_blur(gpu, picture_state, &targets[target_index], depth, blurs, near_count)) {
                     /* A later frame may take the cut-out. The slot exists from now on, as after its capture. */
-                    if (!all[first + 3].frame_only && slot_read_later(all, next, made, false) && capture(made, false)) {
-                        near_cut_slot = made;
-                        near_cut_depth = blur.depth;
+                    if (!made.frame_only && slot_read_later(all, near_end, made.slot, false) && capture(made.slot, false)) {
+                        near_cut_slot = made.slot;
+                        near_cut_depth = blurs[near_count - 1].depth;
                     }
                     target = pass_color = targets[target_index];
-                    return near_count;
+                    return near_end - first;
                 }
             }
         }
