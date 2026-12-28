@@ -405,7 +405,8 @@ static void DefocusMainType02(DefocusLayer *layer, ZrFrame *frame) {
     if (frame == NULL) {
         return;
     }
-    zr_target_capture(frame, X1_FRAME_CAPTURE_SCREEN_WORK);
+    /* Only the draw that puts the picture back reads it. */
+    zr_target_capture_for_frame(frame, X1_FRAME_CAPTURE_SCREEN_WORK);
 
     /* The alpha of the copy: 0x80 everywhere, as the forced top bit made it. */
     zr_state_default(&state);

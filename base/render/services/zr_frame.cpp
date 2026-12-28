@@ -441,6 +441,11 @@ struct ZrContext {
      * overwrite it. */
     int deferred_capture_slot = -1;
     ZrGpuTexture *deferred_capture_target = nullptr;
+    /* The slot whose cut-out a joined blur of what is near did not make (near_blur_of), or -1, and the depth it was cut out
+     * behind: made after all when something reads it, from the picture that the blur was made of. */
+    int near_cut_slot = -1;
+    float near_cut_depth = 0.0f;
+    void make_near_cut();
     /* The state of the light the scenery throws on the lit surfaces (zr_bounce.h), render side. */
     zr_bounce::State *bounce_state = nullptr;
     /* The state of optional cinematic HDR post-processing (zr_cinema.h), render side. */
@@ -1676,6 +1681,40 @@ bool joins_soft_layers() {
     return wanted;
 }
 
+/* Where a sprite of a capture lies that shows it one texel a pixel, moved by whole pixels across and by less than two rows'
+ * distance from whole rows down. v: its six vertices, of one depth and the color 128. False for any other. */
+bool copy_place_of(const ZrGpuVertex *v, int width, int height, zr_picture::SoftLayer *layer) {
+    const ZrGpuVertex &a = v[0], &b = v[5];
+    for (int i = 0; i < 6; i++) {
+        /* The corners in zr_2d_sprite's order: 0 1 2, 2 1 3. */
+        const bool right = i == 1 || i == 4 || i == 5, low = i == 2 || i == 3 || i == 5;
+        if (v[i].x != (right ? b.x : a.x) || v[i].u != (right ? b.u : a.u) || v[i].y != (low ? b.y : a.y) ||
+            v[i].v != (low ? b.v : a.v) || v[i].z != a.z || v[i].q != 1.0f || v[i].r != 128 || v[i].g != 128 ||
+            v[i].b != 128 || v[i].a != a.a)
+            return false;
+    }
+    if (!(a.x < b.x && a.y < b.y))
+        return false;
+    /* A pixel n takes the texel n + move of each direction (the device puts the point x of the drawing space on
+     * x + 0.5 of the target). */
+    const double texels_x = (static_cast<double>(b.u) - a.u) * width, texels_y = (static_cast<double>(b.v) - a.v) * height;
+    if (std::fabs(texels_x - (b.x - a.x)) > 1e-3 || std::fabs(texels_y - (b.y - a.y)) > 1e-3)
+        return false;
+    const double move_x = static_cast<double>(a.u) * width - a.x - 0.5, move_y = static_cast<double>(a.v) * height - a.y - 0.5;
+    const double across = std::round(move_x), down = std::floor(move_y + 1.0 / 512.0);
+    if (std::fabs(move_x - across) > 1.0 / 512.0 || std::fabs(across) > 64.0 || std::fabs(down) > 64.0)
+        return false;
+    layer->across = static_cast<int>(across);
+    layer->down = static_cast<int>(down);
+    layer->part = static_cast<float>(std::max(0.0, move_y - down));
+    layer->x0 = static_cast<int>(std::ceil(a.x));
+    layer->x1 = static_cast<int>(std::ceil(b.x));
+    layer->y0 = static_cast<int>(std::ceil(a.y));
+    layer->y1 = static_cast<int>(std::ceil(b.y));
+    layer->depth = a.z;
+    return true;
+}
+
 /* Whether a draw is a soft copy of the picture over itself: the capture in slot, one texel a pixel, moved by whole pixels
  * across and by less than two rows' distance from whole rows down, mixed in with one alpha behind one depth. The layers
  * of Episode I's defocus effects are such (DefocusMainType01). */
@@ -1706,37 +1745,104 @@ bool soft_layer_of(const Cmd &cmd, const std::vector<ZrGpuVertex> &vertices, int
         p.luma_weights[0] != 0 || p.luma_weights[1] != 0 || p.luma_weights[2] != 0 || p.sample_filter != 0 ||
         p.lighting != 0 || cmd.depth_feather != ZR_DEPTH_FEATHER_OFF)
         return false;
-    const ZrGpuVertex *v = vertices.data() + cmd.first;
-    const ZrGpuVertex &a = v[0], &b = v[5];
-    for (int i = 0; i < 6; i++) {
-        /* The corners in zr_2d_sprite's order: 0 1 2, 2 1 3. */
-        const bool right = i == 1 || i == 4 || i == 5, low = i == 2 || i == 3 || i == 5;
-        if (v[i].x != (right ? b.x : a.x) || v[i].u != (right ? b.u : a.u) || v[i].y != (low ? b.y : a.y) ||
-            v[i].v != (low ? b.v : a.v) || v[i].z != a.z || v[i].q != 1.0f || v[i].r != 128 || v[i].g != 128 ||
-            v[i].b != 128 || v[i].a != a.a)
-            return false;
-    }
-    if (a.a == 0 || a.a > 128 || !(a.z >= 1.0f && a.z <= 16777215.0f) || !(a.x < b.x && a.y < b.y))
+    const ZrGpuVertex &a = vertices[cmd.first];
+    if (a.a == 0 || a.a > 128 || !(a.z >= 1.0f && a.z <= 16777215.0f) || !copy_place_of(&a, width, height, layer))
         return false;
-    /* A pixel n takes the texel n + move of each direction (the device puts the point x of the drawing space on
-     * x + 0.5 of the target). */
-    const double texels_x = (static_cast<double>(b.u) - a.u) * width, texels_y = (static_cast<double>(b.v) - a.v) * height;
-    if (std::fabs(texels_x - (b.x - a.x)) > 1e-3 || std::fabs(texels_y - (b.y - a.y)) > 1e-3)
-        return false;
-    const double move_x = static_cast<double>(a.u) * width - a.x - 0.5, move_y = static_cast<double>(a.v) * height - a.y - 0.5;
-    const double across = std::round(move_x), down = std::floor(move_y + 1.0 / 512.0);
-    if (std::fabs(move_x - across) > 1.0 / 512.0 || std::fabs(across) > 64.0 || std::fabs(down) > 64.0)
-        return false;
-    layer->across = static_cast<int>(across);
-    layer->down = static_cast<int>(down);
-    layer->part = static_cast<float>(std::max(0.0, move_y - down));
-    layer->x0 = static_cast<int>(std::ceil(a.x));
-    layer->x1 = static_cast<int>(std::ceil(b.x));
-    layer->y0 = static_cast<int>(std::ceil(a.y));
-    layer->y1 = static_cast<int>(std::ceil(b.y));
-    layer->depth = a.z;
     *alpha = static_cast<float>(a.a) / 128.0f;
     return true;
+}
+
+/* Whether a run of commands is Episode I's blur of what is near (DefocusMainType02 and the DefocusMainType03 after it): the
+ * picture is captured, its alpha set, what lies behind a depth cut out of it, the result captured into another slot, the
+ * picture put back, and the cut-out laid over it up to three times, moved. Returns how many commands it is, or 0. */
+size_t near_blur_of(const std::vector<Cmd> &all, size_t first, const std::vector<ZrGpuVertex> &vertices, int width, int height,
+                    zr_picture::NearBlur *blur) {
+    if (first + 5 >= all.size())
+        return 0;
+    const Cmd &taken = all[first], &whole = all[first + 1], &cut = all[first + 2], &made = all[first + 3], &back = all[first + 4];
+    const auto capture = [](const Cmd &c) { return c.type == CmdType::Capture && !c.partial && !c.page; };
+    if (!capture(taken) || !capture(made) || taken.slot == made.slot)
+        return 0;
+    /* A draw of plain sprites into the game target with this description and nothing unusual in its parameters. */
+    const auto plain = [&](const Cmd &c, const ZrGpuPipelineDesc &want) {
+        const ZrGpuDrawParams &p = c.params;
+        return c.type == CmdType::Draw && c.texture2.kind == ZR_TEXTURE_NONE && c.count >= 6 && c.count % 6 == 0 && !c.indexed &&
+               !c.card && !c.scene && !c.page && static_cast<size_t>(c.first) + c.count <= vertices.size() &&
+               same_bytes(c.desc, want) && p.alpha_test_invert == 0 && p.premultiply == ZR_PREMULTIPLY_NONE &&
+               p.integer_color == 0 && p.fog_enable == 0 && p.scissor_enable == 0 && p.luma_weights[0] == 0 &&
+               p.luma_weights[1] == 0 && p.luma_weights[2] == 0 && p.sample_filter == 0 && p.lighting == 0 &&
+               c.depth_feather == ZR_DEPTH_FEATHER_OFF;
+    };
+    ZrGpuPipelineDesc want = {};
+    want.topology = ZR_TOPOLOGY_TRIANGLES;
+    want.has_depth = 1;
+    want.depth_test = ZR_DEPTH_ALWAYS;
+    want.color_mask = ZR_COLOR_MASK_ALPHA;
+    /* One color over the whole target. */
+    const auto covers = [&](const Cmd &c, uint8_t color, uint8_t alpha) {
+        if (c.count != 6 || c.texture.kind != ZR_TEXTURE_NONE || c.params.alpha_test != ZR_ATEST_ALWAYS)
+            return false;
+        const ZrGpuVertex *v = vertices.data() + c.first;
+        const ZrGpuVertex &a = v[0], &b = v[5];
+        for (int i = 0; i < 6; i++) {
+            const bool right = i == 1 || i == 4 || i == 5, low = i == 2 || i == 3 || i == 5;
+            if (v[i].x != (right ? b.x : a.x) || v[i].y != (low ? b.y : a.y) || v[i].z != a.z || v[i].r != color ||
+                v[i].g != color || v[i].b != color || v[i].a != alpha)
+                return false;
+        }
+        return std::ceil(a.x) <= 0.0f && std::ceil(a.y) <= 0.0f && std::ceil(b.x) >= static_cast<float>(width) &&
+               std::ceil(b.y) >= static_cast<float>(height);
+    };
+    if (!plain(whole, want) || !covers(whole, 0, 128))
+        return 0;
+    want.depth_test = ZR_DEPTH_GREATER;
+    want.color_mask = ZR_COLOR_MASK_RGB | ZR_COLOR_MASK_ALPHA;
+    if (!plain(cut, want) || !covers(cut, 0, 0))
+        return 0;
+    blur->depth = vertices[cut.first].z;
+    if (!(blur->depth >= 1.0f && blur->depth <= 16777215.0f))
+        return 0;
+    /* The picture put back as it was. */
+    want.depth_test = ZR_DEPTH_ALWAYS;
+    zr_picture::SoftLayer place;
+    if (!plain(back, want) || back.count != 6 || back.texture.kind != ZR_TEXTURE_CAPTURE || back.texture.slot != taken.slot ||
+        back.sampler != (ZR_SAMPLER_CLAMP_U | ZR_SAMPLER_CLAMP_V) || back.params.tfx != ZR_TFX_DECAL || back.params.tcc != 1 ||
+        back.params.alpha_test != ZR_ATEST_ALWAYS || !copy_place_of(&vertices[back.first], width, height, &place) ||
+        place.across != 0 || place.down != 0 || place.part >= 0.49f || place.x0 > 0 || place.y0 > 0 || place.x1 < width ||
+        place.y1 < height)
+        return 0;
+    want.depth_test = ZR_DEPTH_GREATER;
+    want.blend_enable = 1;
+    want.blend_a = ZR_SEL_CS;
+    want.blend_b = ZR_SEL_CD;
+    want.blend_c = ZR_SEL_FIX;
+    want.blend_d = ZR_SEL_CD;
+    blur->count = 0;
+    size_t next = first + 5;
+    for (; next < all.size() && blur->count < zr_picture::kNearCopies; next++) {
+        const Cmd &c = all[next];
+        if (!plain(c, want) || c.texture.kind != ZR_TEXTURE_CAPTURE || c.texture.slot != made.slot ||
+            c.count > 6u * static_cast<uint32_t>(zr_picture::kNearCopies - blur->count) ||
+            c.sampler != (ZR_SAMPLER_LINEAR | ZR_SAMPLER_CLAMP_U | ZR_SAMPLER_CLAMP_V) || c.params.tfx != ZR_TFX_MODULATE ||
+            c.params.tcc != 1 || c.params.alpha_test != ZR_ATEST_GREATER || c.params.alpha_ref != 0 || c.params.fix > 128)
+            break;
+        const int before = blur->count;
+        for (uint32_t k = 0; k < c.count; k += 6) {
+            const ZrGpuVertex &v = vertices[c.first + k];
+            zr_picture::SoftLayer &copy = blur->copies[blur->count];
+            const float share = static_cast<float>(c.params.fix) / 128.0f, alpha = static_cast<float>(v.a) / 128.0f;
+            if (v.a == 0 || v.a > 128 || !copy_place_of(&v, width, height, &copy) || copy.x0 < 0 || copy.y0 < 0 ||
+                copy.x1 < width || copy.y1 < height ||
+                (blur->count > 0 && (share != blur->share || alpha != blur->alpha || copy.depth != blur->copies[0].depth))) {
+                blur->count = before;
+                return before ? next - first : 0;
+            }
+            blur->share = share;
+            blur->alpha = alpha;
+            blur->count++;
+        }
+    }
+    return blur->count ? next - first : 0;
 }
 
 /* Whether the frame, or one after it, still reads a capture slot from a command on, before it is replaced. frame_only:
@@ -2049,6 +2155,16 @@ ZrGpuTexture *ZrContext::capture(int slot, bool native) {
         capture_native[slot] = native;
     }
     return captures[slot];
+}
+
+void ZrContext::make_near_cut() {
+    if (near_cut_slot < 0)
+        return;
+    const int slot = near_cut_slot;
+    near_cut_slot = -1;
+    if (ZrGpuTexture *to = capture(slot, false))
+        if (!zr_picture::near_cut(gpu, picture_state, depth, near_cut_depth, to))
+            zlog_write(log_channel(), ZLOG_WARN, "the cut-out of a blur that slot %d holds was not made", slot);
 }
 
 ZrGpuTexture *ZrContext::capture_any(int slot) {
@@ -2407,6 +2523,21 @@ void ZrContext::execute(ZrFrame *frame) {
             zr_gpu_set_vsync_mode(gpu, flush_vsync);
             zr_gpu_set_hdr(gpu, flush_hdr_mode, flush_hdr_display, frame_hdr_paper_white);
         }
+    }
+    /* The cut-out of the last frame's blur: made now if this frame reads it before it is replaced, or may not say so. */
+    if (near_cut_slot >= 0) {
+        const bool resizing =
+            frame->width != target_width || frame->height != target_height || frame->space_width != space_width;
+        const bool want_keep = !frame->hold && zr_views::level(views) == zr_views::kFrame;
+        const int slot = near_cut_slot;
+        const auto replaces = [slot](const Cmd &c) {
+            return (c.type == CmdType::Downsample || (c.type == CmdType::Capture && !c.partial)) && c.slot == slot;
+        };
+        if (!resizing && !frame->hold && !want_keep && !slot_read_later(frame->commands, 0, slot, true) &&
+            std::any_of(frame->commands.begin(), frame->commands.end(), replaces))
+            near_cut_slot = -1;
+        else
+            make_near_cut();
     }
     /* Resolve any deferred trailing full-target capture from the previous frame before resizing or
      * overwriting the target. If this frame never reads the slot before overwriting it whole, the
@@ -3172,6 +3303,36 @@ void ZrContext::execute(ZrFrame *frame) {
             target_height != ZR_GAME_HEIGHT)
             return 0;
         const std::vector<Cmd> &all = frame->commands;
+        const auto spans = [&](size_t next) { /* something is to happen between the commands */
+            return (post_before != SIZE_MAX && post_before > first && post_before < next) ||
+                   (zprepass_next < zprepass_epochs.size() && zprepass_epochs[zprepass_next].start < next);
+        };
+        static const bool near_wanted = zr_phone_way("ZOHAR_NEAR_BLUR");
+        zr_picture::NearBlur blur;
+        const size_t near_count =
+            near_wanted ? near_blur_of(all, first, frame->vertices, target_width, target_height, &blur) : 0;
+        if (near_count && !spans(first + near_count)) {
+            const int taken = all[first].slot, made = all[first + 3].slot;
+            const size_t next = first + near_count;
+            if (!slot_read_later(all, next, taken, all[first].frame_only) && !slot_read_later(all, next, made, true)) {
+                if (!picture_state)
+                    picture_state = zr_picture::create();
+                /* The second picture is about to be drawn into: a cut-out that still waits for it is made first, unless this
+                 * blur's replaces it. */
+                if (near_cut_slot != made)
+                    make_near_cut();
+                if (zr_picture::near_blur(gpu, picture_state, &targets[target_index], depth, blur)) {
+                    near_cut_slot = -1;
+                    /* A later frame may take the cut-out. The slot exists from now on, as after its capture. */
+                    if (!all[first + 3].frame_only && slot_read_later(all, next, made, false) && capture(made, false)) {
+                        near_cut_slot = made;
+                        near_cut_depth = blur.depth;
+                    }
+                    target = pass_color = targets[target_index];
+                    return near_count;
+                }
+            }
+        }
         zr_picture::SoftLayer layers[zr_picture::kSoftLayers];
         float alpha = 0.0f;
         int count = 0;
@@ -3189,12 +3350,11 @@ void ZrContext::execute(ZrFrame *frame) {
             count++;
             next += 2;
         }
-        const auto within = [&](size_t at) { return at != SIZE_MAX && at > first && at < next; };
-        if (count < 2 || within(post_before) || (zprepass_next < zprepass_epochs.size() && zprepass_epochs[zprepass_next].start < next) ||
-            slot_read_later(all, next, all[first].slot, all[next - 2].frame_only))
+        if (count < 2 || spans(next) || slot_read_later(all, next, all[first].slot, all[next - 2].frame_only))
             return 0;
         if (!picture_state)
             picture_state = zr_picture::create();
+        make_near_cut();
         if (!zr_picture::soft_layers(gpu, picture_state, &targets[target_index], depth, layers, count, alpha))
             return 0;
         target = pass_color = targets[target_index];

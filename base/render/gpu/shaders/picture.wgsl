@@ -2714,6 +2714,93 @@ fn soft_pair(in: PairOut) -> @location(0) vec4f {
     return select(own, vec4f(both, u.p[0].z), pair_takes(in.own, in.takes.z));
 }
 
+// ---- program near_blur
+// Episode I's blur of what is near (DefocusMainType02 and 03), in one pass. The game cuts the picture out where its depth
+// lies behind a step, black and with an alpha of 0, and lays up to three moved copies of the cut-out over the picture,
+// each through the sampler's filter and only where the filtered alpha is not 0. A copy reads two rows: where both are
+// near the sampler mixes them, and where one is cut out it counts as black.
+// p[0]: the picture's size, the depth step from which on a pixel is near, the share of a copy. p[1]: the depth step from
+// which on a pixel takes no copy, the copies' vertex alpha in parts of 128, their number. p[2] to p[4], one for each
+// copy: how far its upper row lies across and down, in parts of the picture, the first column and row it covers.
+// p[5]: the part of the lower row for each copy, and the height of a row.
+struct NearOut {
+    @builtin(position) position: vec4f,
+    @location(0) own: vec2f,
+}
+@group(0) @binding(2) var near_picture: texture_2d<f32>;
+@group(0) @binding(3) var near_depth: texture_2d<f32>;
+@group(0) @binding(4) var near_nearest: sampler;
+
+@vertex
+fn vs_near_blur(@builtin(vertex_index) index: u32) -> NearOut {
+    let c = vec2f(f32((index << 1u) & 2u), f32(index & 2u));
+    var out: NearOut;
+    out.position = vec4f(c.x * 2.0 - 1.0, 1.0 - c.y * 2.0, 0.0, 1.0);
+    out.own = c;
+    return out;
+}
+
+fn near_step(at: vec2f) -> f32 {
+    return round(textureSampleLevel(near_depth, near_nearest, at, 0.0).r * 16777215.0);
+}
+
+// The picture as the copy leaves it: its color, and in the last lane the alpha that the copy wrote (0: none).
+fn near_copy(held: vec4f, at: vec2f, pixel: vec2f, copy: vec4f, part: f32) -> vec4f {
+    if (pixel.x < copy.z || pixel.y < copy.w) {
+        return held;
+    }
+    let upper = at + copy.xy;
+    let lower = upper + vec2f(0.0, u.p[5].w);
+    let upper_near = near_step(upper) >= u.p[0].z;
+    let lower_near = near_step(lower) >= u.p[0].z;
+    let alpha = (select(0.0, 1.0 - part, upper_near) + select(0.0, part, lower_near)) * u.p[1].y;
+    if (alpha * 128.0 < 0.5) {
+        return held;
+    }
+    var color = vec3f(0.0);
+    if (upper_near && lower_near) {
+        color = textureSampleLevel(near_picture, linear_clamp, upper + vec2f(0.0, u.p[5].w * part), 0.0).rgb;
+    } else if (upper_near) {
+        color = textureSampleLevel(near_picture, linear_clamp, upper, 0.0).rgb * (1.0 - part);
+    } else {
+        color = textureSampleLevel(near_picture, linear_clamp, lower, 0.0).rgb * part;
+    }
+    return vec4f(mix(held.rgb, color, u.p[0].w), alpha);
+}
+
+@fragment
+fn near_blur(in: NearOut) -> @location(0) vec4f {
+    let own = textureSampleLevel(near_picture, linear_clamp, in.own, 0.0);
+    let pixel = floor(in.position.xy);
+    var held = vec4f(own.rgb, 0.0);
+    held = near_copy(held, in.own, pixel, u.p[2], u.p[5].x);
+    if (u.p[1].z > 1.5) {
+        held = near_copy(held, in.own, pixel, u.p[3], u.p[5].y);
+    }
+    if (u.p[1].z > 2.5) {
+        held = near_copy(held, in.own, pixel, u.p[4], u.p[5].z);
+    }
+    if (held.a == 0.0 || near_step(in.own) >= u.p[1].x) {
+        return own;
+    }
+    return held;
+}
+
+// ---- program near_cut
+// The cut-out that near_blur lays over the picture, by itself: the picture where it is near, with a whole alpha, and
+// nothing elsewhere. p[0].z: the depth step from which on a pixel is near.
+@group(0) @binding(2) var cut_picture: texture_2d<f32>;
+@group(0) @binding(3) var cut_depth: texture_2d<f32>;
+
+@fragment
+fn near_cut(in: ImageOut) -> @location(0) vec4f {
+    let q = vec2i(floor(in.position.xy));
+    if (round(textureLoad(cut_depth, q, 0).r * 16777215.0) < u.p[0].z) {
+        return vec4f(0.0);
+    }
+    return vec4f(textureLoad(cut_picture, q, 0).rgb, 1.0);
+}
+
 // ---- program soft_run
 // Up to three pairs of soft copies (soft_pair) behind depths that lie one before the other, in one pass. A pixel behind
 // the first depth takes all of them, one behind the next all but the first, and so on. The pairs that a pixel takes make

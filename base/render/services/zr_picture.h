@@ -194,6 +194,21 @@ bool soft_layers_ready(ZrGpuDevice *gpu, State *state, ZrGpuTexture *target);
  * picture, which takes the target's place in *target_swap. */
 bool soft_layers(ZrGpuDevice *gpu, State *state, ZrGpuTexture **target_swap, ZrGpuTexture *depth, const SoftLayer *layers,
                  int count, float alpha);
+/* The blur of what is near: the picture is cut out behind depth, and up to kNearCopies moved copies of the cut-out are laid
+ * over it, each with share of its color where the filtered cut-out is not empty. */
+enum { kNearCopies = 3 };
+struct NearBlur {
+    SoftLayer copies[kNearCopies]; /* across, down, part, x0 and y0 count, and depth: before which they are drawn */
+    int count = 0;
+    float depth = 0.0f; /* 0 to 2^24: what lies behind it is cut out */
+    float share = 0.0f; /* of a copy's color */
+    float alpha = 0.0f; /* that a copy writes where it is whole */
+};
+/* Records the pass, over a target of 8 bits a color. The picture as it was stays in near_blur_source until the next pass of
+ * soft_layers, near_blur or near_cut. */
+bool near_blur(ZrGpuDevice *gpu, State *state, ZrGpuTexture **target_swap, ZrGpuTexture *depth, const NearBlur &blur);
+/* Draws the cut-out of the last near_blur into to, from the picture it was made of and the depth behind depth. */
+bool near_cut(ZrGpuDevice *gpu, State *state, ZrGpuTexture *depth_texture, float depth, ZrGpuTexture *to);
 /* Ensures state's full-res RGBA16F copy texture matches width x height (with STORAGE usage) and
  * returns a pointer to its slot so zr_cinema can write directly into it and swap with the target
  * zero-copy without allocating a second 4K scratch texture. */

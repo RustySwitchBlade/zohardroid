@@ -178,6 +178,9 @@ struct State {
     bool soft_layers_tried[2] = {};
     ZrGpuImageProgram *soft_layers_prog[2] = {};
     ZrGpuImageProgram *soft_pair_prog = nullptr, *soft_run_prog = nullptr; /* over a target of 8 bits */
+    ZrGpuImageProgram *near_blur_prog = nullptr;                          /* the same */
+    bool near_cut_tried[2] = {};
+    ZrGpuImageProgram *near_cut_prog[2] = {};
     ZrGpuTexture *soft_copy = nullptr; /* the target's second picture, in turn with it */
     /* Tone mapping program (AgX / ACES). */
     bool tonemap_tried[2] = {};
@@ -292,7 +295,8 @@ void destroy(ZrGpuDevice *gpu, State *s) {
                                  s->light_depth, s->light_reduce, s->light_main, s->light_resolve, s->light_factor,
                                  s->glow_down, s->glow_spread, s->glow_bloom_upsample, s->glow_light_combine,
                                  s->downsample_rgba8, s->area, s->smaa_edges, s->smaa_weights, s->taa_resolve,
-                                 s->soft_layers_prog[0], s->soft_layers_prog[1], s->soft_pair_prog, s->soft_run_prog})
+                                 s->soft_layers_prog[0], s->soft_layers_prog[1], s->soft_pair_prog, s->soft_run_prog,
+                                 s->near_blur_prog, s->near_cut_prog[0], s->near_cut_prog[1]})
         zr_gpu_image_program_destroy(gpu, p);
     for (int f = 0; f < 2; f++) {
         for (ZrGpuImageProgram *p : {s->occ_apply[f], s->light_apply[f], s->glow_apply[f], s->glow_apply_fast[f], s->glow_light[f],
@@ -577,6 +581,9 @@ void ensure_soft_layers_program(ZrGpuDevice *gpu, State *s, int target_fmt) {
             s->soft_run_prog = make_program(gpu, "soft_run", target_fmt, ZR_GPU_IMAGE_REPLACE,
                                             {ZR_GPU_IMAGE_FLOAT, ZR_GPU_IMAGE_DEPTH}, ZR_GPU_TIMED_FLAT,
                                             zr_phone_way("ZOHAR_RUN_EDGES") ? "RUN_EDGES" : nullptr, 3);
+        if (!fmt_idx)
+            s->near_blur_prog = make_program(gpu, "near_blur", target_fmt, ZR_GPU_IMAGE_REPLACE,
+                                             {ZR_GPU_IMAGE_FLOAT, ZR_GPU_IMAGE_DEPTH}, ZR_GPU_TIMED_FLAT, nullptr, 3);
     }
 }
 
@@ -1625,6 +1632,59 @@ bool soft_layers(ZrGpuDevice *gpu, State *s, ZrGpuTexture **target_swap, ZrGpuTe
         std::swap(*target_swap, s->soft_copy);
     }
     return true;
+}
+
+/* The step of a 24-bit depth texture that a draw's own depth falls on. */
+static float depth_step(float depth) {
+    return static_cast<float>(std::round(depth / 16777216.0 * 16777215.0));
+}
+
+bool near_blur(ZrGpuDevice *gpu, State *s, ZrGpuTexture **target_swap, ZrGpuTexture *depth, const NearBlur &blur) {
+    if (!target_swap || !depth || blur.count < 1 || blur.count > kNearCopies ||
+        zr_gpu_texture_format(*target_swap) != ZR_GPU_FORMAT_RGBA8 || !soft_layers_ready(gpu, s, *target_swap) ||
+        !s->near_blur_prog)
+        return false;
+    int width = 0, height = 0, space_width = 0, space_height = 0;
+    zr_gpu_texture_size(*target_swap, &width, &height);
+    zr_gpu_texture_space(*target_swap, &space_width, &space_height);
+    zr_gpu_texture_set_space(s->soft_copy, space_width, space_height);
+    float p[6][4] = {{static_cast<float>(width), static_cast<float>(height), depth_step(blur.depth), blur.share},
+                     {depth_step(blur.copies[0].depth), blur.alpha, static_cast<float>(blur.count), 0.0f}};
+    for (int k = 0; k < blur.count; k++) {
+        const SoftLayer &copy = blur.copies[k];
+        p[2 + k][0] = static_cast<float>(copy.across) / static_cast<float>(width);
+        p[2 + k][1] = static_cast<float>(copy.down) / static_cast<float>(height);
+        p[2 + k][2] = static_cast<float>(copy.x0);
+        p[2 + k][3] = static_cast<float>(copy.y0);
+        p[5][k] = copy.part;
+    }
+    p[5][3] = 1.0f / static_cast<float>(height);
+    ZrGpuTexture *inputs[2] = {*target_swap, depth};
+    if (!zr_gpu_image_pass(gpu, s->near_blur_prog, s->soft_copy, inputs, p, sizeof(p)))
+        return false;
+    std::swap(*target_swap, s->soft_copy);
+    return true;
+}
+
+bool near_cut(ZrGpuDevice *gpu, State *s, ZrGpuTexture *depth_texture, float depth, ZrGpuTexture *to) {
+    if (!gpu || !s || !s->soft_copy || !depth_texture || !to || to == s->soft_copy)
+        return false;
+    int width = 0, height = 0, to_width = 0, to_height = 0;
+    zr_gpu_texture_size(s->soft_copy, &width, &height);
+    zr_gpu_texture_size(to, &to_width, &to_height);
+    if (width != to_width || height != to_height)
+        return false;
+    const int format = zr_gpu_texture_format(to), fmt_idx = format == ZR_GPU_FORMAT_RGBA16F ? 1 : 0;
+    if (!s->near_cut_tried[fmt_idx]) {
+        s->near_cut_tried[fmt_idx] = true;
+        s->near_cut_prog[fmt_idx] = make_program(gpu, "near_cut", format, ZR_GPU_IMAGE_REPLACE,
+                                                 {ZR_GPU_IMAGE_UNFILTERED, ZR_GPU_IMAGE_DEPTH}, ZR_GPU_TIMED_FLAT);
+    }
+    if (!s->near_cut_prog[fmt_idx])
+        return false;
+    const float p[1][4] = {{static_cast<float>(width), static_cast<float>(height), depth_step(depth), 0.0f}};
+    ZrGpuTexture *inputs[2] = {s->soft_copy, depth_texture};
+    return zr_gpu_image_pass(gpu, s->near_cut_prog[fmt_idx], to, inputs, p, sizeof(p));
 }
 
 ZrGpuTexture **target_swap_scratch(ZrGpuDevice *gpu, State *s, int width, int height) {
