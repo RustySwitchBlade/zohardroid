@@ -549,6 +549,16 @@ void zr_frame_convert(const Zr2dVertex *v, ZrGpuVertex *out);
  * from the first triangle to the last, without a surface of the extra outputs. */
 void zr_frame_scene_row(ZrFrame *f, const ZrGpuVertex *vertices, const uint32_t *indices, uint32_t index_count,
                         const ZrGpuVertex *second);
+/* The item of the scene draws from now on, as zr_frame_scene_item set it. */
+void zr_frame_scene_item_now(const ZrFrame *f, int32_t *record, int *family);
+/* zr_scene.cpp: rows of strips can wait to be drawn (zr_scene_rows.inc), for the frame that zr_scene_rows_of names.
+ * Whatever adds to a frame, changes its state or reads what was added calls zr_frame_settle first: they are drawn then. */
+extern std::atomic<ZrFrame *> zr_scene_rows_of;
+void zr_scene_settle(ZrFrame *f);
+inline void zr_frame_settle(ZrFrame *f) {
+    if (f && zr_scene_rows_of.load(std::memory_order_relaxed) == f)
+        zr_scene_settle(f);
+}
 /* zr_scene.cpp: the 114 unit vectors that normal indices select, 3 floats each. */
 const float *zr_scene_normal_table();
 /* zr_scene.cpp: the alpha bytes the vertex stage writes for k times a vertex alpha c, for every c

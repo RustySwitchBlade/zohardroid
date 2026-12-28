@@ -212,6 +212,8 @@ void display_register_options(ZcfgRegistry *r, DisplayOptions *o) {
     now.description_key = "settings.video.resolution";
     o->resolution = zcfg_register_enum(r, "video.resolution", DISPLAY_RESOLUTION_ORIGINAL, kResolutions,
                                        DISPLAY_RESOLUTION_COUNT, &now);
+    const ZcfgMeta next_time = {"settings.video.sharp_text", ZCFG_APPLY_RESTART};
+    o->sharp_text = zcfg_register_bool(r, "video.sharp_text", true, &next_time);
 #if defined(__ANDROID__)
     now.description_key = "settings.video.steady_60";
     o->steady_60 = zcfg_register_bool(r, "video.steady_60", false, &now);
@@ -220,13 +222,23 @@ void display_register_options(ZcfgRegistry *r, DisplayOptions *o) {
 #endif
 }
 
+bool display_sharp_letters(const DisplayOptions &options) {
+    if (!options.sharp_text || !zcfg_get_bool(options.sharp_text))
+        return false;
+    const int lines = options.resolution ? kResolutionLines[zcfg_get_int(options.resolution)] : 0;
+    return lines < 0 || lines >= 720;
+}
+
 void display_faster_drawing(const DisplayOptions &options) {
 #if defined(__ANDROID__)
-    /* The ways of 0.4.3-android12, each with a switch of its own for measuring, which keeps the last word. They are looked
-     * up once, at the first picture. */
+    /* The ways of drawing since 0.4.3-android12, each with a switch of its own for measuring, which keeps the last word. They
+     * are looked up once, when the device is made or at the first picture. */
     if (options.faster_drawing && !zcfg_get_bool(options.faster_drawing))
-        for (const char *way : {"ZOHAR_SHADOW_MARKS", "ZOHAR_STRIP_ROWS", "ZOHAR_VERTEX_FOURS", "ZOHAR_MORE_PLAIN", "ZOHAR_LATE_AT_ONCE",
-                                "ZOHAR_SOFT_LAYERS"})
+        for (const char *way :
+             {"ZOHAR_SHADOW_MARKS", "ZOHAR_STRIP_ROWS", "ZOHAR_VERTEX_FOURS", "ZOHAR_MORE_PLAIN", "ZOHAR_LATE_AT_ONCE",
+              "ZOHAR_SOFT_LAYERS", "ZOHAR_COPY_DRAWS", "ZOHAR_KEEP_FRAMEBUFFERS", "ZOHAR_ROW_JOBS", "ZOHAR_ROW_LONE",
+              "ZOHAR_PLAIN_STREAMS", "ZOHAR_SOFT_PAIRS", "ZOHAR_SOFT_RUN", "ZOHAR_RUN_EDGES", "ZOHAR_SHORT_FOG",
+              "ZOHAR_SPARE_COPIES", "ZOHAR_DROP_OUTSIDE", "ZOHAR_SMALL_TARGET"})
             setenv(way, "0", 0);
 #else
     (void)options;

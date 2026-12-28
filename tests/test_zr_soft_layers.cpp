@@ -1,7 +1,9 @@
 /* Soft copies of the picture over itself, as Episode I's defocus effects lay them: each a capture of the picture and a
  * draw that mixes it back moved by a pixel, behind a depth. The picture that comes out is compared with one computed
  * here layer by layer from the picture before. The renderer draws such layers one by one, or together on a phone
- * (ZOHAR_SOFT_LAYERS); the test runs both ways and says how many passes the device began. */
+ * (ZOHAR_SOFT_LAYERS); the test runs both ways and says how many passes the device began. Two or three of the usual pairs
+ * are one blur there (ZOHAR_SOFT_RUN), which takes a neighbour of another depth for one of the pixel's own: that one is
+ * compared where the texels it reads lie at one depth. */
 #include "zohar/zlog.h"
 #include "zohar/zr.h"
 #include "zohar/zr_gpu.h"
@@ -91,6 +93,11 @@ void draw_layer(ZrFrame *f, const Layer &layer, int slot, bool for_frame) {
     zr_2d_sprite(f, corners);
 }
 
+/* A phone's target holds whole levels (ZOHAR_SMALL_TARGET), so each layer rounds there, as it did on the console. */
+bool small_target() {
+    return zr_phone_way("ZOHAR_SMALL_TARGET");
+}
+
 /* The same on a picture of numbers, 0 to 1, red green blue alpha. */
 void compute_layer(std::vector<double> &picture, const Layer &layer) {
     const std::vector<double> before = picture;
@@ -113,6 +120,8 @@ void compute_layer(std::vector<double> &picture, const Layer &layer) {
                 const double copy = level(x - layer.right, y - layer.down, k) * 15.0 / 16.0 +
                                     level(x - layer.right, y - layer.down + 1, k) / 16.0;
                 p[k] = copy * a + p[k] * (1.0 - a);
+                if (small_target())
+                    p[k] = std::floor(p[k] * 255.0 + 0.5) / 255.0;
             }
             p[3] = a;
         }
@@ -120,6 +129,7 @@ void compute_layer(std::vector<double> &picture, const Layer &layer) {
 
 struct Result {
     int worst = 0;
+    int ramps = 0, noise = 0; /* the worst among the pixels whose neighbours lie at one depth, in each half of the picture */
     size_t off = 0;
     uint64_t passes = 0;
 };
@@ -171,6 +181,11 @@ Result run(ZrImage *image, const std::vector<Layer> &layers, bool for_frame, boo
         if (off > 2 && r.worst <= 2)
             std::printf("  pixel (%d, %d) part %d is %d, computed %.3f\n", static_cast<int>(i / 4) % kWidth,
                         static_cast<int>(i / 4) / kWidth, static_cast<int>(i % 4), got[i], want[i] * 255.0);
+        const int x = static_cast<int>(i / 4) % kWidth, y = static_cast<int>(i / 4) / kWidth;
+        if (x % kTile >= 4 && y % kTile >= 4 && y % kTile < kTile - 3) {
+            int &inside = ((x / 64) + (y / 64)) & 1 ? r.noise : r.ramps;
+            inside = std::max(inside, off);
+        }
         r.worst = std::max(r.worst, off);
         r.off += off != 0;
     }
@@ -178,13 +193,22 @@ Result run(ZrImage *image, const std::vector<Layer> &layers, bool for_frame, boo
 }
 
 void check(ZrImage *image, const char *name, const std::vector<Layer> &layers, bool joined, bool for_frame = true,
-           bool after = false) {
+           bool after = false, bool pairs = false) {
     const Result r = run(image, layers, for_frame, after);
-    std::printf("%s: %zu layers, %llu passes, %zu of %d parts off, by %d levels at most\n", name, layers.size(),
-                static_cast<unsigned long long>(r.passes), r.off, kWidth * kHeight * 4, r.worst);
+    std::printf("%s: %zu layers, %llu passes, %zu of %d parts off, by %d levels at most (inside a depth %d, noise %d)\n",
+                name, layers.size(), static_cast<unsigned long long>(r.passes), r.off, kWidth * kHeight * 4, r.worst, r.ramps,
+                r.noise);
     /* Two: the device rounds each layer in the target's half floats, and a level decides which way the next one's copy
-     * rounds. */
-    ZTEST_CHECK(r.worst <= 2);
+     * rounds. Three over whole levels, where each layer's sum rounds as well. */
+    const bool one_blur = pairs && small_target() && zr_phone_way("ZOHAR_SOFT_LAYERS") && zr_phone_way("ZOHAR_SOFT_PAIRS") &&
+                          zr_phone_way("ZOHAR_SOFT_RUN");
+    if (one_blur) {
+        ZTEST_CHECK(r.passes < layers.size() / 2 + 3);
+        ZTEST_CHECK(r.ramps <= 2);
+        ZTEST_CHECK(r.noise <= 9); /* single pixels of any color beside one another: no game's picture */
+        return;
+    }
+    ZTEST_CHECK(r.worst <= (small_target() ? 3 : 2));
     /* Drawn one by one a layer takes two passes, the copy and the draw; together two layers take one. */
     if (zr_phone_way("ZOHAR_SOFT_LAYERS") && joined)
         ZTEST_CHECK(r.passes < layers.size() + 3);
@@ -223,22 +247,43 @@ int main(int argc, char **argv) {
 
     const std::vector<Layer> field = {{1, 0, 5000, 64}, {0, 1, 5000, 64}, {1, 0, 3000, 64},
                                       {0, 1, 3000, 64}, {1, 0, 2000, 64}, {0, 1, 2000, 64}};
-    check(image, "a field's six", field, true);
+    check(image, "a field's six", field, true, true, false, true);
+    check(image, "the same, the near ones last", {{1, 0, 2000, 64}, {0, 1, 2000, 64}, {1, 0, 3000, 64}, {0, 1, 3000, 64},
+                                                  {1, 0, 5000, 64}, {0, 1, 5000, 64}}, true, true, false, true);
     check(image, "two", {{1, 0, 5000, 64}, {0, 1, 5000, 64}}, true);
     check(image, "three", {{1, 0, 5000, 64}, {0, 1, 9001, 64}, {1, 0, 3000, 64}}, true);
     check(image, "nearer ones last", {{1, 0, 1500, 64}, {0, 1, 1500, 64}, {1, 0, 2500, 64}, {0, 1, 5000, 64}}, true);
+    check(image, "two pairs", {{1, 0, 1500, 64}, {0, 1, 1500, 64}, {1, 0, 9000, 64}, {0, 1, 9000, 64}}, true, true, false, true);
+    check(image, "two pairs of another alpha", {{1, 0, 1500, 40}, {0, 1, 1500, 40}, {1, 0, 9000, 40}, {0, 1, 9000, 40}}, true, true,
+          false, true);
     check(image, "other ways and steps", {{-1, 0, 5000, 96}, {0, -1, 5000, 96}, {3, -2, 16000001, 96}, {-2, 5, 9001, 96}},
           true);
     check(image, "behind near depths", {{1, 0, 16000001, 64}, {0, 1, 16000000, 64}, {1, 0, 200001, 64}, {0, 1, 200000, 64}},
           true);
     check(image, "one over all", {{0, 0, 16777215, 32}, {2, 2, 16777215, 32}, {0, 1, 16777215, 32}}, true);
     check(image, "nine", {{1, 0, 5000, 64}, {0, 1, 5000, 64}, {1, 0, 3000, 64}, {0, 1, 3000, 64}, {1, 0, 2000, 64},
-                          {0, 1, 2000, 64}, {1, 0, 1501, 64}, {0, 1, 1501, 64}, {1, 0, 101, 64}}, true);
+                          {0, 1, 2000, 64}, {1, 0, 1501, 64}, {0, 1, 1501, 64}, {1, 0, 101, 64}}, true, true, false, true);
     /* Not together: a layer alone, alphas that differ, and a copy that is read again. */
     check(image, "one", {{1, 0, 5000, 64}}, false);
     check(image, "different alphas", {{1, 0, 5000, 64}, {0, 1, 5000, 32}, {1, 0, 5000, 64}}, false);
     check(image, "the copy read later", field, false, true, true);
     check(image, "the copy kept for the next frame", field, false, false);
+    /* An effect that needs half floats changes the target's format under a picture that nobody draws anew, as in a pause:
+     * it stays where it is. */
+    ZrFrame *f = zr_frame_begin(ctx);
+    draw_tiles(f, image);
+    zr_frame_submit(f);
+    const std::vector<uint8_t> before = read_picture();
+    ZrPictureOptions options = {};
+    options.antialiasing = ZR_ANTIALIASING_SMAA;
+    zr_context_set_picture_options(ctx, &options);
+    zr_frame_submit(zr_frame_begin(ctx));
+    const std::vector<uint8_t> after = read_picture();
+    int moved = 0;
+    for (size_t i = 0; i < before.size(); i++)
+        moved = std::max(moved, std::abs(before[i] - after[i]));
+    std::printf("the picture under a change of format: %d levels off at most\n", moved);
+    ZTEST_CHECK(moved <= 1);
     zr_image_destroy(image);
     zr_context_destroy(ctx);
     ZTEST_END();

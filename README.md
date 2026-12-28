@@ -33,7 +33,7 @@ An unofficial Android fork of [Project Zohar](https://github.com/OpokXeno/projec
 |---|---|
 | **Pixel 8 Pro** | Playable. This is the phone I test on most |
 | **Samsung Galaxy Note 20 5G** | Runs for a player with a custom graphics driver (Turnip) and all graphics settings on, at about 16 pictures a second at 720p. The [crash at the start](https://github.com/RustySwitchBlade/zohardroid/issues/2) in 0.4.3-android10 is fixed since android11 |
-| **Umidigi A3S**, 2 GB of memory | Most places I tried run at about 30 pictures a second, the game's own speed |
+| **Umidigi A3S**, 2 GB of memory | Most places I tried run at the game's own 30 pictures a second, and at 50 to 60 with *Frame rate* set to 60. Cutscenes with many effects are slower |
 
 Have you tried another phone or a handheld? [Tell me how it runs](https://github.com/RustySwitchBlade/zohardroid/issues).
 
@@ -54,6 +54,7 @@ Have you tried another phone or a handheld? [Tell me how it runs](https://github
 | **Converting on the phone** | Your disc is converted right on the phone, without a computer. Packed discs (`.7z`, `.zip`) work too |
 | **Steady 60 fps** | Off by default. Runs the game at 60 fps and, at higher resolutions such as 1080p, lowers the resolution when your phone can't keep up |
 | **Faster drawing** | Makes slow phones much faster. You can turn it off under **Settings > Graphics** |
+| **Sharp letters** | Episode I's dialogue, subtitles and menus with high-resolution letters, from 720p on. You can turn them off under **Settings > Graphics** |
 | **Moving your saves** | Back up all saves to one `.zip`, and import them on another phone |
 | **Report a problem** | Fills in a bug report with your phone's details and lets you read it before anything is sent |
 
@@ -79,7 +80,15 @@ To update, install the new `.apk` over the old one. Your game data, saves and se
 
 ## What's new
 
-**0.4.3-android14**
+**0.4.3-android15**
+
+- Faster on slow phones. On my Umidigi A3S with *Frame rate* set to 60, the walking parts of Episode I that I tried now run at 50 to 60 pictures a second, and the first battle at about 50. With android13 they had 30 to 46. Cutscenes with many effects are still slower, 30 to 40 in the one I measured. **Settings > Graphics > Faster drawing** turns this off as well.
+- Sharp letters for Episode I's dialogue, subtitles and menus when *Internal resolution* is 720p or higher. The app draws them on your phone. Numbers, headings and the names of attacks in battle still look as before. You can turn it off: **Settings > Graphics > Sharp letters**.
+
+Older versions:
+
+<details>
+<summary>0.4.3-android14</summary>
 
 - Leaving the app right after you start it, or while the shaders compile, no longer crashes the game or the app's menu.
 - The touch controls fade out when you haven't touched the screen for a while (10 seconds, or what you choose in **Settings > Controls > Hide when not used**), and right away when you use a controller. A touch brings them back. Tested with imitated controller input only, not with a real controller yet.
@@ -87,7 +96,7 @@ To update, install the new `.apk` over the old one. Your game data, saves and se
 - On such a phone with the same chip and driver as the Umidigi A3S, *Lighting* and *Shadows* no longer close the game: what the driver can't do stays off.
 - The CPU figure on the screen counts the whole processor, not one core.
 
-Older versions:
+</details>
 
 <details>
 <summary>0.4.3-android13</summary>

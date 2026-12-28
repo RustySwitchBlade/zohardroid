@@ -2648,15 +2648,152 @@ fn occlusion_light_apply(in: ImageOut) -> @location(0) vec4f {
     return vec4f(rgb, 1.0);
 }
 
+// ---- program soft_pair
+// Two soft copies of an 8-bit picture over itself behind one depth, the second one row above: the pair that Episode I's
+// blur is made of. The same as soft_layers, for that case alone, with a third of its time on a GE8300 (2.9 ms a pass
+// against 10.9): the places of the texels come from the vertices, so the chip reads them ahead, and the sampler mixes
+// the two rows of a copy, which is exact between whole levels.
+// p[0]: the picture's size, the layers' alpha, the depth step behind which they take a pixel. p[1]: how far the first
+// layer's copy lies across and down, the part of the next row, the first column it covers. p[2]: the same of the second,
+// and the first row it covers.
+struct PairOut {
+    @builtin(position) position: vec4f,
+    @location(0) own: vec2f,
+    @location(1) side: vec2f,
+    @location(2) above: vec2f,
+    @location(3) above_side: vec2f,
+    // What each layer adds in this part of the picture, and the depth step.
+    @location(4) @interpolate(flat) takes: vec3f,
+}
+@group(0) @binding(2) var pair_picture: texture_2d<f32>;
+@group(0) @binding(3) var pair_depth: texture_2d<f32>;
+@group(0) @binding(4) var pair_nearest: sampler;
+
+// Four rectangles: the columns before the first layer's first and those from it on, the rows before the second layer's
+// first and those from it on.
+@vertex
+fn vs_soft_pair(@builtin(vertex_index) index: u32) -> PairOut {
+    let corner = index % 6u;
+    let right = corner == 1u || corner == 4u || corner == 5u;
+    let low = corner == 2u || corner == 3u || corner == 5u;
+    let first_covers = ((index / 6u) & 1u) != 0u;
+    let second_covers = index >= 12u;
+    let size = u.p[0].xy;
+    let x = select(select(0.0, u.p[1].w, right), select(u.p[1].w, size.x, right), first_covers);
+    let y = select(select(0.0, u.p[2].w, low), select(u.p[2].w, size.y, low), second_covers);
+    let own = vec2f(x, y) / size;
+    let side = vec2f(u.p[1].x, u.p[1].y + u.p[1].z) / size;
+    let above = u.p[2].xy / size;
+    var out: PairOut;
+    out.position = vec4f(own.x * 2.0 - 1.0, 1.0 - own.y * 2.0, 0.0, 1.0);
+    out.own = own;
+    out.side = own + side;
+    out.above = own + above;
+    out.above_side = own + side + above;
+    out.takes = vec3f(select(0.0, u.p[0].z, first_covers), select(0.0, u.p[0].z, second_covers),
+                      select(0.0, u.p[0].w, first_covers || second_covers));
+    return out;
+}
+
+// Whether the layers take a pixel, by its depth in the whole steps of a 24-bit depth texture. Through a sampler: a load
+// looks up the texture's size first.
+fn pair_takes(at: vec2f, limit: f32) -> bool {
+    return round(textureSampleLevel(pair_depth, pair_nearest, at, 0.0).r * 16777215.0) < limit;
+}
+
+@fragment
+fn soft_pair(in: PairOut) -> @location(0) vec4f {
+    let own = textureSampleLevel(pair_picture, linear_clamp, in.own, 0.0);
+    let side = textureSampleLevel(pair_picture, linear_clamp, in.side, 0.0).rgb;
+    let above = textureSampleLevel(pair_picture, linear_clamp, in.above, 0.0).rgb;
+    let above_side = textureSampleLevel(pair_picture, linear_clamp, in.above_side, 0.0).rgb;
+    // The first layer over this pixel and over the one above, and the second, which copies the two.
+    let first = mix(own.rgb, side, in.takes.x);
+    let first_above = mix(above, above_side, select(0.0, in.takes.x, pair_takes(in.above, in.takes.z)));
+    let both = mix(first, mix(first_above, first, u.p[2].z), in.takes.y);
+    return select(own, vec4f(both, u.p[0].z), pair_takes(in.own, in.takes.z));
+}
+
+// ---- program soft_run
+// Up to three pairs of soft copies (soft_pair) behind depths that lie one before the other, in one pass. A pixel behind
+// the first depth takes all of them, one behind the next all but the first, and so on. The pairs that a pixel takes make
+// one blur over the texels up to three columns to the left and three rows up, which is four texels of the sampler here,
+// one for each two by two of them (soft_run_taps of zr_picture.cpp works out where and how much). A neighbour that takes
+// no pair keeps its color through all of them, so what lies behind it does not count: where the pixel to the left or the
+// one above is such a near one, the texels end there (RUN_EDGES). Left out: neighbours that take fewer pairs than the
+// pixel, and near ones that touch it at a corner.
+// p[0]: the picture's size, the layers' alpha, the number of blurs. p[1]: the depth steps, the first pair's first.
+// p[2] to p[5], p[6] to p[9], p[10] to p[13]: the four texels of a pixel that takes one pair (two of them are empty), two or
+// three: how far across and down in parts of the picture, and the share. Lane w of the first two of each: how far across
+// they all lie when the pixel to the left is near, and how far down when the one above is.
+struct RunOut {
+    @builtin(position) position: vec4f,
+    @location(0) own: vec2f,
+}
+@group(0) @binding(2) var run_picture: texture_2d<f32>;
+@group(0) @binding(3) var run_depth: texture_2d<f32>;
+@group(0) @binding(4) var run_nearest: sampler;
+
+@vertex
+fn vs_soft_run(@builtin(vertex_index) index: u32) -> RunOut {
+    let c = vec2f(f32((index << 1u) & 2u), f32(index & 2u));
+    var out: RunOut;
+    out.position = vec4f(c.x * 2.0 - 1.0, 1.0 - c.y * 2.0, 0.0, 1.0);
+    out.own = c;
+    return out;
+}
+
+const RUN_EDGES: bool = false;
+
+fn run_depth_at(at: vec2f) -> f32 {
+    return round(textureSampleLevel(run_depth, run_nearest, at, 0.0).r * 16777215.0);
+}
+
+fn run_tap(at: vec2f, tap: vec4f, edge: vec2f) -> vec3f {
+    var place = tap.xy;
+    if (RUN_EDGES) {
+        place = select(place, edge, edge < vec2f(0.0));
+    }
+    return textureSampleLevel(run_picture, linear_clamp, at + place, 0.0).rgb * tap.z;
+}
+
+fn run_blur(at: vec2f, a: vec4f, b: vec4f, c: vec4f, d: vec4f) -> vec4f {
+    var edge = vec2f(0.0);
+    if (RUN_EDGES) {
+        let step = 1.0 / u.p[0].xy;
+        edge = vec2f(select(0.0, a.w, run_depth_at(at - vec2f(step.x, 0.0)) >= u.p[1].z),
+                     select(0.0, b.w, run_depth_at(at - vec2f(0.0, step.y)) >= u.p[1].z));
+    }
+    return vec4f(run_tap(at, a, edge) + run_tap(at, b, edge) + run_tap(at, c, edge) + run_tap(at, d, edge), u.p[0].z);
+}
+
+@fragment
+fn soft_run(in: RunOut) -> @location(0) vec4f {
+    let depth = run_depth_at(in.own);
+    if (depth < u.p[1].x) {
+        return run_blur(in.own, u.p[10], u.p[11], u.p[12], u.p[13]);
+    }
+    if (depth < u.p[1].y) {
+        return run_blur(in.own, u.p[6], u.p[7], u.p[8], u.p[9]);
+    }
+    if (depth < u.p[1].z) {
+        return run_blur(in.own, u.p[2], u.p[3], u.p[4], u.p[5]);
+    }
+    return textureSampleLevel(run_picture, linear_clamp, in.own, 0.0);
+}
+
 // ---- program soft_layers
 // Two soft copies of the picture over itself in one pass (soft_layers of zr_picture.cpp). A layer mixes a copy of the
 // picture, in levels of 255 and moved by whole pixels across and by a part of a pixel down, into the pixels of its
 // rectangle whose depth lies behind it. The second layer copies what the first left, so its texels take the first layer
-// too. Which layers take a pixel is found from the depth in the first pass over a run and carried to the next as minus
-// the sum of their bits in the alpha: such a pixel ends with the layers' alpha, and any other keeps its own.
+// too. Which layers take a pixel is found from the depth in the first pass over a run and carried to the next in the
+// alpha (soft_carried): such a pixel ends with the layers' alpha, and any other keeps its own.
 // p[0]: the last column and row, 1 in a run's first pass, 1 in its last. p[1], p[2]: the pass's layers: across, down, the
 // part of the next row, the layer's bit. p[3].x: the alpha. p[4] to p[13], four layers a vector, eight layers: the depth
 // step behind which a layer takes a pixel, the rectangle's first and end column, its first and end row.
+// Whether the picture has 8 bits: zr_picture.cpp writes true here for that program. A constant, because a slow phone pays
+// for every step of a pixel (two milliseconds a pass on a GE8300 when this was looked up).
+const soft_small: bool = false;
 @group(0) @binding(2) var soft_picture: texture_2d<f32>;
 @group(0) @binding(3) var soft_depth: texture_2d<f32>;
 
@@ -2684,10 +2821,34 @@ fn soft_four(depth: f32, at: vec2f, k: i32) -> vec4f {
     return select(vec4f(0.0), vec4f(1.0, 2.0, 4.0, 8.0), takes);
 }
 
+// The alpha between two passes over a run: minus the sum of the bits of the layers that take the pixel, or its own alpha.
+// 8 bits hold 128 and the sum (six layers), or the own alpha in the console's steps, 0 to 128.
+fn soft_carried(taken: u32, own: f32) -> f32 {
+    if (soft_small) {
+        return select(round(own * 128.0), 128.0 + f32(taken), taken != 0u) / 255.0;
+    }
+    return select(own, -f32(taken), taken != 0u);
+}
+
+// The sum of the bits in a carried alpha, and the pixel's own alpha when that is 0.
+fn soft_carried_bits(alpha: f32) -> u32 {
+    if (soft_small) {
+        return u32(max(round(alpha * 255.0) - 128.0, 0.0));
+    }
+    return u32(max(-alpha, 0.0));
+}
+
+fn soft_carried_own(alpha: f32) -> f32 {
+    if (soft_small) {
+        return select(alpha, round(alpha * 255.0) / 128.0, u.p[0].z < 0.5);
+    }
+    return alpha;
+}
+
 // The layers that take the pixel q, whose alpha is given, as the sum of their bits.
 fn soft_taken(q: vec2i, alpha: f32) -> u32 {
     if (u.p[0].z < 0.5) {
-        return u32(max(-alpha, 0.0));
+        return soft_carried_bits(alpha);
     }
     let depth = soft_depth_at(q);
     let bits = soft_four(depth, vec2f(q), 0) + soft_four(depth, vec2f(q), 1) * 16.0;
@@ -2697,7 +2858,7 @@ fn soft_taken(q: vec2i, alpha: f32) -> u32 {
 // Whether the pass's first layer takes the pixel q.
 fn soft_takes_first(q: vec2i, alpha: f32) -> bool {
     if (u.p[0].z < 0.5) {
-        return (u32(max(-alpha, 0.0)) & u32(u.p[1].w)) != 0u;
+        return (soft_carried_bits(alpha) & u32(u.p[1].w)) != 0u;
     }
     let depth = soft_depth_at(q);
     let at = vec2f(q);
@@ -2725,7 +2886,11 @@ fn soft_layers(in: ImageOut) -> @location(0) vec4f {
     let own = textureLoad(soft_picture, q, 0);
     let taken = soft_taken(q, own.a);
     if (taken == 0u) {
-        return own;
+        if (!soft_small) {
+            return own;
+        }
+        let alpha = soft_carried_own(own.a);
+        return vec4f(own.rgb, select(soft_carried(0u, alpha), alpha, u.p[0].w > 0.5));
     }
     var color = own.rgb;
     // The upper of the first layer's two texels.
@@ -2752,5 +2917,5 @@ fn soft_layers(in: ImageOut) -> @location(0) vec4f {
             color = soft_mix(color, soft_first(soft_inside(above)), soft_first(soft_inside(below)), u.p[2].z);
         }
     }
-    return vec4f(color, select(-f32(taken), u.p[3].x, u.p[0].w > 0.5));
+    return vec4f(color, select(soft_carried(taken, 0.0), u.p[3].x, u.p[0].w > 0.5));
 }

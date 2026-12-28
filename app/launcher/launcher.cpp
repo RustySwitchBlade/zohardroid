@@ -3047,6 +3047,7 @@ int app_run_launcher(const AppArgs &args) {
         return Z_EXIT_QUIT;
     int w = 0, h = 0;
     zp_window_get_drawable(l.window, &w, &h, nullptr);
+    display_faster_drawing(l.settings.display); /* also for the menus' own device */
     const bool made = start_graphics(&l);
     zp_surface_release();
     if (!made) {

@@ -53,6 +53,7 @@ add_library(zohar_base STATIC
     render/services/zr_frame.cpp
     render/services/zr_dds.cpp
     render/services/zr_levels.cpp
+    render/services/zr_letters.cpp
     render/services/zr_replace.cpp
     render/services/zr_bounce.cpp
     render/services/zr_cinema.cpp

@@ -112,6 +112,8 @@ int main(int argc, char **argv) {
     ZTEST_CHECK_STR(place(display.mipmaps).c_str(), "graphics/quality");
     ZTEST_CHECK_STR(place(display.anisotropy).c_str(), "graphics/quality");
     ZTEST_CHECK_EQ(zcfg_get_int(display.mipmaps), 0);
+    ZTEST_CHECK_STR(place(display.sharp_text).c_str(), "graphics/quality");
+    ZTEST_CHECK(zcfg_get_bool(display.sharp_text));
     ZTEST_CHECK_STR(zcfg_enum_name(display.anisotropy, zcfg_get_int(display.anisotropy)), "off");
     ZTEST_CHECK_STR(zcfg_enum_name(display.mipmaps, 1), "scenery");
     ZTEST_CHECK_STR(zcfg_enum_name(display.anisotropy, 4), "16x");

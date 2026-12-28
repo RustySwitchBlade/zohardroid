@@ -576,6 +576,8 @@
 "settings.video.lighting" = "Calidad de iluminación en personajes y objetos.\n- Por vértice: iluminación original de consola.\n- Por píxel: sombreado más suave y detallado con poco coste."
 "settings.video.lighting.choice.vertex" = "por vértice (original)"
 "settings.video.lighting.choice.pixel" = "por píxel"
+"settings.video.sharp_text.label" = "Letras nítidas"
+"settings.video.sharp_text" = "Dibuja en alta resolución las letras de los diálogos, los subtítulos y los menús del Episodio I. Se usa a partir de 720p: con menos resolución se ven mejor las letras de la consola.\nDesactívalo para ver las letras de la consola. Un mod con letras propias se usa en ambos casos."
 "settings.video.mipmaps.label" = "Niveles de textura (mipmaps)"
 "settings.video.mipmaps" = "Reduce el parpadeo en suelos y paredes lejanos.\n- Original: igual que en consola.\n- Escenario: mantiene nítidas las superficies lejanas a alta resolución casi sin coste."
 "settings.video.mipmaps.choice.original" = "original"

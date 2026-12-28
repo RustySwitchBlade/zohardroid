@@ -22,6 +22,7 @@
 #include "problem_report.h"
 #include "program_controls.h"
 #include "save_files.h"
+#include "scratch_file.h"
 #include "settings_autosave.h"
 #include "speed_control.h"
 #include "gpu_driver.h"
@@ -45,6 +46,7 @@
 #include "zohar/zr.h"
 #include "zohar/zr_driver.h"
 #include "zohar/zr_gpu.h"
+#include "zohar/zr_letters.h"
 #include "zohar/zr_scene.h"
 #include "zohar/zr_views.h"
 #include "zohar/zreport.h"
@@ -1377,6 +1379,39 @@ bool service(void *user) {
     return keep_running;
 }
 
+/* The sharp letters are a little wider than their old places: so many of the console's pixels more are drawn on each side
+ * (ZGameRunArgs.font_margin). */
+constexpr int kSharpLetterMargin = 2;
+
+/* A font of the program (ui/fonts), null when it is missing or damaged. follow: zr_letters_open. */
+ZrLetters *open_letters(const char *name, float follow, int log) {
+    char base[1024] = "";
+    zp_path(ZP_PATH_EXECUTABLE, base, sizeof(base));
+    const std::string path = std::string(base) + "ui/fonts/" + name;
+    std::vector<uint8_t> bytes;
+    ZrLetters *letters = nullptr;
+    if (read_whole(std::fopen(path.c_str(), "rb"), size_t{4} << 20, &bytes))
+        letters = zr_letters_open(bytes.data(), bytes.size(), follow);
+    if (!letters)
+        zlog_write(log, ZLOG_WARN, "sharp letters: %s cannot be read, the game keeps its own", path.c_str());
+    return letters;
+}
+
+/* video.sharp_text: has the game's letter sheets drawn with the program's fonts. False when the game has no table of them
+ * or a font is missing. */
+bool use_sharp_letters(ZrContext *render, const ZGameModule *game, int log) {
+    if (!game->letter_sheets || game->letter_sheet_count <= 0)
+        return false;
+    ZrLetters *bold = open_letters("SairaSemiCondensed-Bold.ttf", 0.9f, log);
+    ZrLetters *thin = bold ? open_letters("SairaSemiCondensed-Medium.ttf", 0.8f, log) : nullptr;
+    if (!thin) {
+        zr_letters_close(bold);
+        return false;
+    }
+    zr_context_set_letters(render, bold, thin, game->letter_sheets, game->letter_sheet_count);
+    return true;
+}
+
 /* A failure that ends the session before it starts: always a line on the error stream (in
  * English, for the logs), and a dialog for a person in the interface language. A hidden run is
  * an automated one, nobody is there to close a dialog and it would appear on the desktop of
@@ -1817,7 +1852,7 @@ int app_run_session(const AppArgs &args) {
      * (mods.cpp). */
     const ZcfgOption *active_mods = mods_active_option(settings, game->id);
     bool mod_font_shadow = true;
-    int mod_font_margin = 0;
+    int mod_font_margin = -1; /* no mod says */
     int mod_caption_background = 0;
     mods_mount_session(files, game, active_mods ? zcfg_get_string(active_mods) : "", args.mods, pack, s.log,
                        &mod_font_shadow, &mod_font_margin, &mod_caption_background);
@@ -1881,6 +1916,8 @@ int app_run_session(const AppArgs &args) {
      * dumped (docs/base/texture-replacement.md). */
     zr_context_set_image_files(s.render, files);
     zr_context_set_image_dump(s.render, zcfg_get_string(texture_dump_setting));
+    if (display_sharp_letters(display_options) && use_sharp_letters(s.render, game, s.log) && mod_font_margin < 0)
+        mod_font_margin = kSharpLetterMargin;
     if (args.hidden && args.skip_render_until > 0)
         zr_context_set_skip_draw_until(s.render, static_cast<uint64_t>(args.skip_render_until));
     /* Captures of the extra outputs read them: they are drawn for this run. */
@@ -2214,7 +2251,7 @@ int app_run_session(const AppArgs &args) {
     run.quick_heal_notice_detail = quick_heal_notice_detail;
     run.fast_text_on = fast_text_on;
     run.disable_font_shadow = !mod_font_shadow;
-    run.font_margin = mod_font_margin;
+    run.font_margin = std::max(mod_font_margin, 0);
     run.caption_background = mod_caption_background;
     run.program = data_identity.program[0] ? data_identity.program : nullptr;
     /* The game's own arguments, after its id in the place of a program name. */

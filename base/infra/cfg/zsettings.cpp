@@ -34,6 +34,7 @@ const Place kPlaces[] = {
     {"video.antialiasing_level", "graphics", "quality"},
     {"video.mipmaps", "graphics", "quality"},
     {"video.anisotropy", "graphics", "quality"},
+    {"video.sharp_text", "graphics", "quality"},
     {"video.steady_60", "graphics", "quality"},
     {"video.lighting", "graphics", "lighting"},
     {"video.materials", "graphics", "lighting"},

@@ -577,6 +577,8 @@
 "settings.video.lighting" = "Shading quality on characters and objects.\n- Per vertex: original console lighting.\n- Per pixel: smoother, more detailed shading at low cost."
 "settings.video.lighting.choice.vertex" = "per vertex (original)"
 "settings.video.lighting.choice.pixel" = "per pixel"
+"settings.video.sharp_text.label" = "Sharp letters"
+"settings.video.sharp_text" = "Draws the letters of Episode I's dialogue, subtitles and menus in a high resolution. Used at 720p and more: at lower resolutions the letters of the console game look better.\nTurn it off for the letters of the console game. A mod with letters of its own is used in either case."
 "settings.video.mipmaps.label" = "Texture levels (mipmaps)"
 "settings.video.mipmaps" = "Reduces shimmering on distant floors and walls.\n- Original: matches the console game.\n- Scenery: keeps distant surfaces sharp at high resolutions with almost no cost."
 "settings.video.mipmaps.choice.original" = "original"

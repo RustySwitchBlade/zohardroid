@@ -470,6 +470,9 @@ void zr_target_capture_for_frame(ZrFrame *f, int slot);
  * on), and the rest of the slot holds what it held. For draws that read the picture at their own place, as the
  * passes of a shadow volume do: a copy of the whole picture for each costs more than they do. */
 void zr_target_capture_area(ZrFrame *f, int slot, float x0, float y0, float x1, float y1);
+/* Whether a game leaves out a capture that it makes in every frame in case a later one wants it: on a phone, whose
+ * graphics chip needs a tenth of a frame for each (ZOHAR_SPARE_COPIES). */
+int zr_spares_captures(void);
 /* Whether draws that must not touch a pixel twice take ZR_MASKTEST_ONCE instead of a capture of what
  * the draws before them left (ZOHAR_SHADOW_MARKS, a phone's way): each capture ends the render pass. */
 int zr_mask_marks(void);

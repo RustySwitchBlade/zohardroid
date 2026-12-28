@@ -66,7 +66,7 @@ struct PerfStats {
     uint64_t stats_cpu_start_ns = 0, stats_logic_start = 0, stats_skipped_bytes = 0;
     uint64_t stats_scene_vertices = 0, stats_scene_triangles = 0, stats_scene_us = 0, stats_scene_strips = 0,
              stats_scene_layers = 0, stats_scene_items = 0, stats_scene_prepared = 0, stats_scene_runs = 0,
-             stats_scene_rows = 0, stats_scene_apart = 0, stats_scene_fours = 0;
+             stats_scene_rows = 0, stats_scene_apart = 0, stats_scene_settles = 0, stats_scene_fours = 0;
     /* What the game culled itself, what the scene frustum test culled, and the 2D draws that wrote
      * depth after the scene. */
     uint64_t stats_culled_models = 0, stats_culled_blocks = 0, stats_culled_frustum = 0, stats_depth_after_scene = 0;
@@ -211,7 +211,7 @@ void stats_clear(PerfStats *s) {
     s->stats_scene_vertices = s->stats_scene_triangles = s->stats_scene_us = s->stats_scene_strips = 0;
     s->stats_scene_layers = 0;
     s->stats_scene_items = 0;
-    s->stats_scene_runs = s->stats_scene_rows = s->stats_scene_apart = s->stats_scene_fours = 0;
+    s->stats_scene_runs = s->stats_scene_rows = s->stats_scene_apart = s->stats_scene_settles = s->stats_scene_fours = 0;
     s->stats_scene_prepared = 0;
     s->stats_culled_models = s->stats_culled_blocks = s->stats_culled_frustum = s->stats_depth_after_scene = 0;
     s->stats_blocks_given = s->stats_blocks_hidden = 0;
@@ -368,6 +368,7 @@ void stats_turn(PerfStats *s) {
     s->stats_scene_runs += scene.runs;
     s->stats_scene_rows += scene.rows;
     s->stats_scene_apart += scene.rows_apart;
+    s->stats_scene_settles += scene.row_settles;
     s->stats_scene_fours += scene.vertices_by_four;
     s->stats_scene_prepared += scene.items_prepared;
     s->stats_culled_models += scene.models_culled_by_caller;
@@ -671,13 +672,14 @@ void stats_turn(PerfStats *s) {
         }
         zlog_write(s->log, ZLOG_INFO,
                    "calls: ms a picture: encode=%.2f finish=%.2f submit=%.2f acquire=%.2f present=%.2f wait=%.2f, passes=%.1f, "
-                   "strips=%.0f rows=%.0f (apart %.0f) by-four=%.0f",
+                   "strips=%.0f rows=%.0f (apart %.0f, settled %.1f times) by-four=%.0f",
                    ms[ZR_GPU_PHASE_ENCODE], ms[ZR_GPU_PHASE_FINISH], ms[ZR_GPU_PHASE_SUBMIT],
                    ms[ZR_GPU_PHASE_ACQUIRE], ms[ZR_GPU_PHASE_PRESENT], ms[ZR_GPU_PHASE_WAIT],
                    static_cast<double>(passes - s->stats_passes_start) /
                        static_cast<double>(std::max<uint64_t>(pictures, 1)),
                    static_cast<double>(s->stats_scene_runs) / turns, static_cast<double>(s->stats_scene_rows) / turns,
-                   static_cast<double>(s->stats_scene_apart) / turns, static_cast<double>(s->stats_scene_fours) / turns);
+                   static_cast<double>(s->stats_scene_apart) / turns, static_cast<double>(s->stats_scene_settles) / turns,
+                   static_cast<double>(s->stats_scene_fours) / turns);
         s->stats_passes_start = passes;
     }
     stats_clear(s);

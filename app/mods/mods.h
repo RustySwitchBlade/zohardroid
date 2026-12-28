@@ -162,7 +162,7 @@ int mods_prepare_layer(const ZGameModule *game, const ZmodList *mods, const std:
  * building the layer when it is not in the cache folder (with its progress on the log). When
  * font_shadow_out is given, writes the effective font_shadow flag from the mounted mods' manifests
  * (true unless the highest mod specifying font_shadow sets it to false). When font_margin_out is
- * given, writes the effective font_margin (0..4) from the mounted mods' manifests (0 when none
+ * given, writes the effective font_margin (0..4) from the mounted mods' manifests (-1 when none
  * specifies it). When caption_background_out is given, writes the effective caption_background
  * opacity (0..100, 0 when none specifies it). Returns the number of mods mounted. */
 int mods_mount_session(ZfsSystem *files, const ZGameModule *game, const char *active,

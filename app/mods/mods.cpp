@@ -312,7 +312,7 @@ int mods_mount_session(ZfsSystem *files, const ZGameModule *game, const char *ac
         zlog_write(log_channel, ZLOG_INFO, "mods: built-in font shadow/outline pass disabled by mod.toml (font_shadow = false)");
     const int font_margin = zmod_list_font_margin(mods);
     if (font_margin_out)
-        *font_margin_out = font_margin;
+        *font_margin_out = zmod_list_has_font_margin(mods) ? font_margin : -1;
     if (font_margin > 0)
         zlog_write(log_channel, ZLOG_INFO,
                    "mods: proportional glyph margin set to %d px by mod.toml (font_margin = %d)", font_margin,

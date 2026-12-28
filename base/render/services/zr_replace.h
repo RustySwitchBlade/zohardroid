@@ -6,6 +6,7 @@
 
 #include "zohar/zfs.h"
 #include "zohar/zr.h"
+#include "zohar/zr_letters.h"
 
 #include <cstdint>
 #include <filesystem>
@@ -92,6 +93,11 @@ std::shared_ptr<Picture> pack_pbr_rmh(const Picture *roughness, const Picture *m
  * not looked up again while a picture of it is in use or after it was found missing or refused.
  * Safe from any thread. */
 std::shared_ptr<const Picture> find(State *s, int width, int height, const uint8_t *rgba, const ZrTwinImage *twin);
+/* The letters of zr_context_set_letters, the state's own from here on. */
+void set_letters(State *s, ZrLetters *bold, ZrLetters *thin, const ZrLetterSheet *sheets, int count);
+/* Picture twin with sharp letters, four times as large (twice with little memory), or null when it is no sheet of letters.
+ * Asked when find has nothing. Safe from any thread. */
+std::shared_ptr<const Picture> letters(State *s, int width, int height, const uint8_t *rgba, const ZrTwinImage *twin);
 /* The relative folder of a twin's pictures in the layout of a mod folder, textures/<path>
  * (zmod_path_of_key): each '\' and ':' of the path a separator. */
 std::filesystem::path twin_folder(const char *path);

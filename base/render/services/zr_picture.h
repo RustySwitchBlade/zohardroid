@@ -185,6 +185,8 @@ struct SoftLayer {
     float depth = 0.0f; /* 0 to 2^24 */
 };
 enum { kSoftLayers = 8 };
+/* How many a run may have over this target: fewer over one of 8 bits a color. */
+int soft_layers_most(const ZrGpuTexture *target);
 /* Whether soft_layers can run: makes its program and the second picture that it draws into. */
 bool soft_layers_ready(ZrGpuDevice *gpu, State *state, ZrGpuTexture *target);
 /* Records passes that lay count soft copies (2 to kSoftLayers) of one alpha over the target in turn, two in each,

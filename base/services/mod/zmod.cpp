@@ -764,6 +764,14 @@ int zmod_list_font_margin(const ZmodList *list) {
     return margin;
 }
 
+bool zmod_list_has_font_margin(const ZmodList *list) {
+    if (list)
+        for (const ZmodInfo &m : list->mods)
+            if (m.valid && m.manifest.font_margin >= 0)
+                return true;
+    return false;
+}
+
 int zmod_list_caption_background(const ZmodList *list) {
     int opacity = 0;
     if (!list)

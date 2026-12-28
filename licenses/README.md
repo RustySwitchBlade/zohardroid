@@ -33,7 +33,7 @@ beside the program, and in the Android package files of their own in
 | `achievement-sounds` | The unlock sound, `ui/sounds/achievement_unlock.wav`: "Level Up 01" by rhodesmas, from freesound | the file as taken | CC BY 4.0 (`CREDITS.txt` in its folder) | Shipped as a file beside the program | zohar |
 | `freetype` | FreeType | 2.14.3 (VER-2-14-3, 0a0221a) | FreeType License (the FTL choice of its FTL or GPL-2.0 dual license). The BDF and PCF drivers, `fthash.c`, the bundled zlib and the HarfBuzz-derived autofit files under the notices in `NOTICES.txt` | Static library from the pinned source, inside RmlUi | zohar |
 | `aurora` | Aurora, its RmlUi WebGPU renderer (`lib/rmlui`) | main branch as read on 2026-12-07, not built | MIT | No code of it is built as is: `base/render/gpu/zr_gpu_styled.cpp` follows its approach and adapts its WGSL gradient and blur shaders | zohar |
-| `fonts` | Orbitron, Saira Semi Condensed, Questrial | Google Fonts releases | SIL Open Font License 1.1 | Font files in `ui/fonts/` beside the program, unmodified | zohar (launcher) |
+| `fonts` | Orbitron, Saira Semi Condensed, Questrial | Google Fonts releases | SIL Open Font License 1.1 | Font files in `ui/fonts/` beside the program, unmodified | zohar (launcher, sharp letters) |
 
 Portions of this software are copyright © 2026 The FreeType Project
 (https://freetype.org). All rights reserved. (This is the credit the FreeType License asks for.)

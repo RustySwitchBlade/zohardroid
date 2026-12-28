@@ -756,6 +756,7 @@ typedef struct ZrSceneStats {
     /* Strips that went through the processor's stage together (ZOHAR_STRIP_ROWS): the rows, and those
      * of them whose strips were drawn one by one all the same. */
     uint32_t rows, rows_apart;
+    uint32_t row_settles; /* how often rows that waited had to be drawn before something else (zr_scene_rows.inc) */
     uint32_t vertices_by_four; /* of their vertices, those computed four at a time (ZOHAR_VERTEX_FOURS) */
 } ZrSceneStats;
 

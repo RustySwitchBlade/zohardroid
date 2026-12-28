@@ -608,6 +608,10 @@ typedef struct ZGameModule {
      * goes on. The play time stands still in between. Main thread, at the program's turn. Null for a game whose play
      * time goes on. */
     void (*play_held)(bool held);
+    /* The Latin letters of the game's fonts, for the sharp letters (zohar/zr_letters.h, video.sharp_text). Null and 0 for a
+     * game whose sheets are not described. */
+    const struct ZrLetterSheet *letter_sheets;
+    int letter_sheet_count;
 } ZGameModule;
 
 ZOHAR_EXTERN_C_END

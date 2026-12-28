@@ -15,6 +15,7 @@
 #include "x1_files.h"
 #include "x1_font.h"
 #include "x1_frame.h"
+#include "x1_letters.h"
 #include "x1_options.h"
 #include "x1_overlay.h"
 #include "x1_pick.h"
@@ -255,4 +256,6 @@ const ZGameModule x1_game_module = {
     x1_debug_in_cutscene_view,
     x1_autosave_behind,
     x1_play_held,
+    x1_letter_sheets,
+    X1_LETTER_SHEETS,
 };

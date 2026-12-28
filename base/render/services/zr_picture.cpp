@@ -53,13 +53,26 @@ std::string program_source(const char *name) {
 namespace {
 
 ZrGpuImageProgram *make_program(ZrGpuDevice *gpu, const char *name, int format, int blend,
-                                std::initializer_list<int> inputs, int timed) {
-    const std::string source = program_source(name);
+                                std::initializer_list<int> inputs, int timed, const char *constant = nullptr,
+                                int vertices = 0) {
+    std::string source = program_source(name);
+    /* constant: a switch of the program that is false in its text. */
+    if (constant) {
+        const std::string off = std::string("const ") + constant + ": bool = false;";
+        const size_t at = source.find(off);
+        if (at == std::string::npos)
+            source.clear();
+        else
+            source.replace(at, off.size(), std::string("const ") + constant + ": bool = true;");
+    }
     const std::vector<int> kinds(inputs);
-    ZrGpuImageProgram *p = source.empty() ? nullptr
-                                          : zr_gpu_image_program_create(gpu, source.c_str(), name, format, blend,
-                                                                        kinds.data(), static_cast<int>(kinds.size()),
-                                                                        timed);
+    /* vertices: of a program that places what it draws itself. */
+    const int count = static_cast<int>(kinds.size());
+    ZrGpuImageProgram *p =
+        source.empty() ? nullptr
+        : vertices     ? zr_gpu_image_program_create_placed(gpu, source.c_str(), name, vertices, format, blend, kinds.data(),
+                                                            count, timed)
+                       : zr_gpu_image_program_create(gpu, source.c_str(), name, format, blend, kinds.data(), count, timed);
     if (!p)
         zlog_write(log_channel(), ZLOG_WARN, "the pass %s of the picture cannot be made", name);
     return p;
@@ -162,8 +175,9 @@ struct State {
     /* Format-converting copy. */
     bool copy_format_tried[2] = {};
     ZrGpuImageProgram *copy_format_prog[2] = {};
-    bool soft_layers_tried = false;
-    ZrGpuImageProgram *soft_layers_prog = nullptr;
+    bool soft_layers_tried[2] = {};
+    ZrGpuImageProgram *soft_layers_prog[2] = {};
+    ZrGpuImageProgram *soft_pair_prog = nullptr, *soft_run_prog = nullptr; /* over a target of 8 bits */
     ZrGpuTexture *soft_copy = nullptr; /* the target's second picture, in turn with it */
     /* Tone mapping program (AgX / ACES). */
     bool tonemap_tried[2] = {};
@@ -278,7 +292,7 @@ void destroy(ZrGpuDevice *gpu, State *s) {
                                  s->light_depth, s->light_reduce, s->light_main, s->light_resolve, s->light_factor,
                                  s->glow_down, s->glow_spread, s->glow_bloom_upsample, s->glow_light_combine,
                                  s->downsample_rgba8, s->area, s->smaa_edges, s->smaa_weights, s->taa_resolve,
-                                 s->soft_layers_prog})
+                                 s->soft_layers_prog[0], s->soft_layers_prog[1], s->soft_pair_prog, s->soft_run_prog})
         zr_gpu_image_program_destroy(gpu, p);
     for (int f = 0; f < 2; f++) {
         for (ZrGpuImageProgram *p : {s->occ_apply[f], s->light_apply[f], s->glow_apply[f], s->glow_apply_fast[f], s->glow_light[f],
@@ -549,11 +563,20 @@ void ensure_copy_format_program(ZrGpuDevice *gpu, State *s, int to_fmt) {
     }
 }
 
-void ensure_soft_layers_program(ZrGpuDevice *gpu, State *s) {
-    if (!s->soft_layers_tried) {
-        s->soft_layers_tried = true;
-        s->soft_layers_prog = make_program(gpu, "soft_layers", ZR_GPU_FORMAT_RGBA16F, ZR_GPU_IMAGE_REPLACE,
-                                           {ZR_GPU_IMAGE_UNFILTERED, ZR_GPU_IMAGE_DEPTH}, ZR_GPU_TIMED_FLAT);
+void ensure_soft_layers_program(ZrGpuDevice *gpu, State *s, int target_fmt) {
+    const int fmt_idx = target_fmt == ZR_GPU_FORMAT_RGBA16F ? 1 : 0;
+    if (!s->soft_layers_tried[fmt_idx]) {
+        s->soft_layers_tried[fmt_idx] = true;
+        s->soft_layers_prog[fmt_idx] = make_program(gpu, "soft_layers", target_fmt, ZR_GPU_IMAGE_REPLACE,
+                                                    {ZR_GPU_IMAGE_UNFILTERED, ZR_GPU_IMAGE_DEPTH}, ZR_GPU_TIMED_FLAT,
+                                                    fmt_idx ? nullptr : "soft_small");
+        if (!fmt_idx)
+            s->soft_pair_prog = make_program(gpu, "soft_pair", target_fmt, ZR_GPU_IMAGE_REPLACE,
+                                             {ZR_GPU_IMAGE_FLOAT, ZR_GPU_IMAGE_DEPTH}, ZR_GPU_TIMED_FLAT, nullptr, 24);
+        if (!fmt_idx)
+            s->soft_run_prog = make_program(gpu, "soft_run", target_fmt, ZR_GPU_IMAGE_REPLACE,
+                                            {ZR_GPU_IMAGE_FLOAT, ZR_GPU_IMAGE_DEPTH}, ZR_GPU_TIMED_FLAT,
+                                            zr_phone_way("ZOHAR_RUN_EDGES") ? "RUN_EDGES" : nullptr, 3);
     }
 }
 
@@ -596,7 +619,7 @@ int prepare(ZrGpuDevice *gpu, State *s, const WarmOptions &opt, bool (*between)(
         return zr_gpu_image_program_count(gpu) - start;
     if (opt.area && !step([&] { ensure_area_program(gpu, s); }))
         return zr_gpu_image_program_count(gpu) - start;
-    if (opt.soft_layers && !step([&] { ensure_soft_layers_program(gpu, s); }))
+    if (opt.soft_layers && !step([&] { ensure_soft_layers_program(gpu, s, opt.target_format); }))
         return zr_gpu_image_program_count(gpu) - start;
     if (opt.helpers) {
         if (!step([&] {
@@ -1431,30 +1454,149 @@ bool tonemap(ZrGpuDevice *gpu, State *s, const TonemapInputs &in) {
     return zr_gpu_image_pass(gpu, s->tonemap_prog[fmt_idx], in.target, &copy, p, sizeof(p));
 }
 
+int soft_layers_most(const ZrGpuTexture *target) {
+    return zr_gpu_texture_format(target) == ZR_GPU_FORMAT_RGBA16F ? kSoftLayers : 6;
+}
+
 bool soft_layers_ready(ZrGpuDevice *gpu, State *s, ZrGpuTexture *target) {
-    if (!gpu || !s || !target || zr_gpu_texture_format(target) != ZR_GPU_FORMAT_RGBA16F)
+    if (!gpu || !s || !target)
         return false;
-    ensure_soft_layers_program(gpu, s);
+    const int format = zr_gpu_texture_format(target);
+    ensure_soft_layers_program(gpu, s, format);
     int width = 0, height = 0;
     zr_gpu_texture_size(target, &width, &height);
-    return s->soft_layers_prog && sized_copy(gpu, s->soft_copy, width, height, ZR_GPU_FORMAT_RGBA16F) != nullptr;
+    return s->soft_layers_prog[format == ZR_GPU_FORMAT_RGBA16F ? 1 : 0] &&
+           sized_copy(gpu, s->soft_copy, width, height, format) != nullptr;
+}
+
+/* Whether two layers that follow one another are the pair that soft_pair draws: behind one depth, the first over the whole
+ * picture but for columns at its left, the second a row down and over all but the rows at its top. */
+static bool is_soft_pair(const SoftLayer &a, const SoftLayer &b, int width, int height) {
+    return a.depth == b.depth && b.across == 0 && b.down == -1 && a.x0 >= 0 && a.x0 < width && a.y0 <= 0 && b.x0 <= 0 &&
+           b.y0 >= 1 && b.y0 < height && a.x1 >= width && b.x1 >= width && a.y1 >= height && b.y1 >= height;
+}
+
+/* The blur of so many pairs in a row, as the shares of the texels: shares[row][column], row 0 the one below the pixel's own,
+ * the next ones going up, and the columns going left. */
+static void soft_run_shares(const SoftLayer &a, const SoftLayer &b, float alpha, int pairs, double shares[5][4]) {
+    double held[5][4] = {};
+    held[1][0] = 1.0;
+    for (int n = 0; n < pairs; n++) {
+        double next[5][4] = {};
+        const auto give = [&next](int row, int column, double share) { next[std::clamp(row, 0, 4)][std::min(column, 3)] += share; };
+        for (int row = 0; row < 5; row++)
+            for (int column = 0; column < 4; column++) {
+                /* The second layer copies the row above of what the first one leaves, the first the column to the left. */
+                const double above = held[row][column] * alpha * (1.0 - b.part), own = held[row][column] - above;
+                for (const auto &[at, part] : {std::pair(row, own), std::pair(row + 1, above)}) {
+                    give(at, column, part * (1.0 - alpha));
+                    give(at, column + 1, part * alpha * (1.0 - a.part));
+                    give(at - 1, column + 1, part * alpha * a.part);
+                }
+            }
+        std::copy(&next[0][0], &next[0][0] + 20, &held[0][0]);
+    }
+    std::copy(&held[0][0], &held[0][0] + 20, &shares[0][0]);
+}
+
+/* Those shares as four texels of a sampler that filters, each over two columns of two rows. Three pairs reach over five
+ * rows: the hundredth that falls on the one below goes to the pixel's own, and the first texels move down by as much.
+ * Lane w: where the texels lie when a near pixel ends the blur after one column or one row. */
+static void soft_run_taps(const double shares[5][4], int pairs, int width, int height, float taps[4][4]) {
+    const int first = pairs < 3 ? 0 : 1;
+    for (int k = 0; k < 4; k++) {
+        const int row = first + k / 2 * 2, column = k % 2 * 2;
+        const double(&low)[4] = shares[row], (&high)[4] = shares[row + 1];
+        const double under = first && row == first ? shares[0][column] + shares[0][column + 1] : 0.0;
+        const double all = low[column] + low[column + 1] + high[column] + high[column + 1] + under;
+        const double left = low[column + 1] + high[column + 1] + (under > 0 ? shares[0][column + 1] : 0.0);
+        const double up = high[column] + high[column + 1] - under;
+        taps[k][0] = all > 0 ? static_cast<float>(-(column + left / all) / width) : 0.0f;
+        taps[k][1] = all > 0 ? static_cast<float>(-(row - 1 + up / all) / height) : 0.0f;
+        taps[k][2] = static_cast<float>(all);
+        taps[k][3] = 0.0f;
+    }
+    double own_column = 0, own_row = 0;
+    for (int row = 0; row < 5; row++)
+        own_column += shares[row][0];
+    for (int column = 0; column < 4; column++)
+        own_row += shares[0][column] + shares[1][column];
+    taps[0][3] = static_cast<float>(-(1.0 - own_column) / width);
+    taps[1][3] = static_cast<float>(-(1.0 - own_row) / height);
+}
+
+/* The whole run in one pass, when its pairs are the same but for their depths: how many of them a pixel takes says which
+ * blur it gets, in whatever order they come. */
+static bool soft_run(ZrGpuDevice *gpu, State *s, ZrGpuTexture **target_swap, ZrGpuTexture *depth, const SoftLayer *layers,
+                     int count, float alpha, int width, int height) {
+    static const bool wanted = zr_phone_way("ZOHAR_SOFT_RUN");
+    const SoftLayer &a = layers[0], &b = layers[1];
+    const int pairs = count / 2;
+    if (!wanted || !s->soft_run_prog || pairs < 2 || pairs > 3 || a.across != -1 || a.down != 0)
+        return false;
+    for (int i = 2; i < count; i++) {
+        const SoftLayer &one = layers[i], &first = layers[i % 2];
+        if (one.across != first.across || one.down != first.down || one.part != first.part || one.x0 != first.x0 ||
+            one.y0 != first.y0)
+            return false;
+    }
+    float p[14][4] = {{static_cast<float>(width), static_cast<float>(height), alpha, 0.0f}};
+    for (int k = 0; k < pairs; k++)
+        p[1][3 - pairs + k] = static_cast<float>(std::round(layers[k * 2].depth / 16777216.0 * 16777215.0));
+    std::sort(p[1], p[1] + 3); /* the first is the depth behind which a pixel takes all; 0 for a pair that is not there */
+    for (int n = 1; n <= 3; n++) {
+        double shares[5][4];
+        soft_run_shares(a, b, alpha, n, shares);
+        soft_run_taps(shares, n, width, height, &p[2 + (n - 1) * 4]);
+    }
+    ZrGpuTexture *inputs[2] = {*target_swap, depth};
+    if (!zr_gpu_image_pass(gpu, s->soft_run_prog, s->soft_copy, inputs, p, sizeof(p)))
+        return false;
+    std::swap(*target_swap, s->soft_copy);
+    return true;
+}
+
+/* The passes of soft_layers when every two layers are such a pair, over a target of 8 bits. */
+static bool soft_pairs(ZrGpuDevice *gpu, State *s, ZrGpuTexture **target_swap, ZrGpuTexture *depth, const SoftLayer *layers,
+                       int count, float alpha, int width, int height) {
+    static const bool wanted = zr_phone_way("ZOHAR_SOFT_PAIRS");
+    if (!wanted || !s->soft_pair_prog || count % 2 || zr_gpu_texture_format(*target_swap) != ZR_GPU_FORMAT_RGBA8)
+        return false;
+    for (int i = 0; i < count; i += 2)
+        if (!is_soft_pair(layers[i], layers[i + 1], width, height))
+            return false;
+    if (soft_run(gpu, s, target_swap, depth, layers, count, alpha, width, height))
+        return true;
+    for (int i = 0; i < count; i += 2) {
+        const SoftLayer &a = layers[i], &b = layers[i + 1];
+        const float p[3][4] = {{static_cast<float>(width), static_cast<float>(height), alpha,
+                                static_cast<float>(std::round(a.depth / 16777216.0 * 16777215.0))},
+                               {static_cast<float>(a.across), static_cast<float>(a.down), a.part, static_cast<float>(a.x0)},
+                               {static_cast<float>(b.across), static_cast<float>(b.down), b.part, static_cast<float>(b.y0)}};
+        ZrGpuTexture *inputs[2] = {*target_swap, depth};
+        if (!zr_gpu_image_pass(gpu, s->soft_pair_prog, s->soft_copy, inputs, p, sizeof(p)))
+            return i != 0;
+        std::swap(*target_swap, s->soft_copy);
+    }
+    return true;
 }
 
 bool soft_layers(ZrGpuDevice *gpu, State *s, ZrGpuTexture **target_swap, ZrGpuTexture *depth, const SoftLayer *layers,
                  int count, float alpha) {
-    if (!target_swap || !depth || !layers || count < 2 || count > kSoftLayers ||
+    if (!target_swap || !depth || !layers || count < 2 || count > soft_layers_most(*target_swap) ||
         !soft_layers_ready(gpu, s, *target_swap))
         return false;
     int width = 0, height = 0, space_width = 0, space_height = 0;
     zr_gpu_texture_size(*target_swap, &width, &height);
     zr_gpu_texture_space(*target_swap, &space_width, &space_height);
     zr_gpu_texture_set_space(s->soft_copy, space_width, space_height);
+    if (soft_pairs(gpu, s, target_swap, depth, layers, count, alpha, width, height))
+        return true;
     float p[14][4] = {};
     p[0][0] = static_cast<float>(width - 1);
     p[0][1] = static_cast<float>(height - 1);
     p[3][0] = alpha;
-    for (int i = 0; i < count; i++) {
-        const SoftLayer &layer = layers[i];
+    const auto place = [&](int i, const SoftLayer &layer) {
         /* The step of a 24-bit depth texture that the draw's own depth, layer.depth / 2^24, falls on. Compared as such:
          * near the camera a float has no room for half a step. */
         p[4 + i / 4][i % 4] = static_cast<float>(std::round(layer.depth / 16777216.0 * 16777215.0));
@@ -1462,7 +1604,11 @@ bool soft_layers(ZrGpuDevice *gpu, State *s, ZrGpuTexture **target_swap, ZrGpuTe
         p[8 + i / 4][i % 4] = static_cast<float>(layer.x1);
         p[10 + i / 4][i % 4] = static_cast<float>(layer.y0);
         p[12 + i / 4][i % 4] = static_cast<float>(layer.y1);
-    }
+    };
+    const bool floats = zr_gpu_texture_format(*target_swap) == ZR_GPU_FORMAT_RGBA16F;
+    ZrGpuImageProgram *program = s->soft_layers_prog[floats ? 1 : 0];
+    for (int i = 0; i < count; i++)
+        place(i, layers[i]);
     for (int i = 0; i < count; i += 2) {
         p[0][2] = i == 0 ? 1.0f : 0.0f;
         p[0][3] = i + 2 >= count ? 1.0f : 0.0f;
@@ -1474,7 +1620,7 @@ bool soft_layers(ZrGpuDevice *gpu, State *s, ZrGpuTexture **target_swap, ZrGpuTe
             p[1 + k][3] = there ? static_cast<float>(1 << (i + k)) : 0.0f;
         }
         ZrGpuTexture *inputs[2] = {*target_swap, depth};
-        if (!zr_gpu_image_pass(gpu, s->soft_layers_prog, s->soft_copy, inputs, p, sizeof(p)))
+        if (!zr_gpu_image_pass(gpu, program, s->soft_copy, inputs, p, sizeof(p)))
             return i != 0;
         std::swap(*target_swap, s->soft_copy);
     }
@@ -1496,7 +1642,9 @@ bool copy_format(ZrGpuDevice *gpu, State *s, ZrGpuTexture *from, ZrGpuTexture *t
         return true;
     const int from_fmt = zr_gpu_texture_format(from);
     const int to_fmt = zr_gpu_texture_format(to);
-    if (from_fmt == to_fmt) {
+    /* The driver of a phone may copy a texture far slower than the chip draws it (PowerVR). */
+    static const bool draws = zr_phone_way("ZOHAR_COPY_DRAWS");
+    if (from_fmt == to_fmt && !(draws && s && to_fmt == ZR_GPU_FORMAT_RGBA8)) {
         if (rect)
             zr_gpu_copy_rect(gpu, from, to, rect[0], rect[1], rect[2], rect[3]);
         else

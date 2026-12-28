@@ -821,6 +821,11 @@ uint32_t zr_gpu_vertices(ZrGpuDevice *d, const ZrGpuVertex *vertices, uint32_t c
  * base_vertex is added to each index (the value zr_gpu_vertices returned). Copied like the
  * vertices. */
 uint32_t zr_gpu_indices(ZrGpuDevice *d, const uint32_t *indices, uint32_t count, uint32_t base_vertex);
+/* The same for the arrays of a whole frame, which the caller leaves as they are until zr_gpu_frame_streams_end. On a phone
+ * they are sent whole, without a look at what the buffers hold already (ZOHAR_PLAIN_STREAMS). */
+uint32_t zr_gpu_frame_vertices(ZrGpuDevice *d, const ZrGpuVertex *vertices, uint32_t count);
+uint32_t zr_gpu_frame_indices(ZrGpuDevice *d, const uint32_t *indices, uint32_t count, uint32_t base_vertex);
+void zr_gpu_frame_streams_end(ZrGpuDevice *d);
 /* Gives the ZrGpuSurface of count vertices of the frame's stream from first_vertex on (a value
  * zr_gpu_vertices returned), for the draws with ZR_GPU_OUTPUT_VERTEX. Calls of one frame name
  * increasing vertices. A vertex never given one reads an unknown value. Copied like the vertices. */
@@ -932,6 +937,12 @@ enum {
 };
 enum { ZR_GPU_IMAGE_REPLACE = 0, ZR_GPU_IMAGE_ADD = 1, ZR_GPU_IMAGE_MULTIPLY = 2, ZR_GPU_IMAGE_SCREEN = 3 };
 typedef struct ZrGpuImageProgram ZrGpuImageProgram;
+/* zr_gpu_image_program_create for a program that places what it draws itself: its vertex entry point is vs_ and the name
+ * of the fragment one instead of vs_image, gives the corners of triangles, vertices in all, and may read the uniform
+ * block. After its inputs it has one more sampler, which takes the nearest texel and clamps. */
+ZrGpuImageProgram *zr_gpu_image_program_create_placed(ZrGpuDevice *d, const char *source, const char *entry, int vertices,
+                                                      int format, int blend, const int *inputs, int input_count,
+                                                      int timed_kind);
 ZrGpuImageProgram *zr_gpu_image_program_create(ZrGpuDevice *d, const char *source, const char *entry, int format,
                                                int blend, const int *inputs, int input_count, int timed_kind);
 /* An image program that also reads the shadow map of the lit draws, at group 1 with the bindings of the

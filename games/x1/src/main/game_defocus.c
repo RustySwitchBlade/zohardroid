@@ -1,6 +1,8 @@
 #include "common.h"
 #include "shared.h"
 #include "main/game_defocus.h"
+#include "main/game.h"
+#include "main/game_loop_state.h"
 #include "main/xgl_2.h"
 #include "main/xgl_render.h"
 #include "xgl_render.h"
@@ -1032,9 +1034,32 @@ static void DefocusMainType11(DefocusLayer *layer, ZrFrame *frame) {
 }
 
 /*
+ * Whether the picture of this frame has to be kept for the next one: a type 9 layer runs, whose flip buffer it is, or a
+ * layer draws the picture of the frame before (types 1 and 4 with source 1). Captures are spared only while the player
+ * walks about: a script that starts such a layer on a cut lets the old shot fade in it, so the shot before has to be there
+ * from the first frame on. Should one start in the field, its first frame reads the picture as it is, as it does when no
+ * effect ran before (defocus_last).
+ */
+static int defocus_keeps_picture(void) {
+    int index;
+
+    if (!zr_spares_captures() || sFlipWriteBack || x1_GameLoopState.kind != GAME_MODE_CF_MAIN) {
+        return 1;
+    }
+    for (index = 0; index < DEFOCUS_LAYER_COUNT; index++) {
+        const DefocusLayer *layer = &x1_GameDefocusParam[index];
+
+        if ((layer->type == 1 || layer->type == 4) && layer->parameters[0] != DEFOCUS_SOURCE_TARGET) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+/*
  * The final-packet callback: draws every layer that has a type, in order. Afterwards the
- * picture is kept for source 1 of the next frame and, while a type 9 layer runs, copied into
- * the flip buffer.
+ * picture is kept for source 1 of the next frame (where captures are spared, only when
+ * defocus_keeps_picture says so) and, while a type 9 layer runs, copied into the flip buffer.
  */
 static void DefocusMainPass(XglPacket *packet) {
     DefocusLayer *layer = x1_GameDefocusParam;
@@ -1103,8 +1128,10 @@ static void DefocusMainPass(XglPacket *packet) {
             zr_fx_draw_capture(frame, X1_FRAME_CAPTURE_SCREEN_WORK, &mono, NULL, DEFOCUS_COLOR_NEUTRAL);
             zr_frame_layer_end(frame);
         }
-        zr_target_capture(frame, sNextSlot);
-        sLastCaptureFlip = x1_frame_flips();
+        if (defocus_keeps_picture()) {
+            zr_target_capture(frame, sNextSlot);
+            sLastCaptureFlip = x1_frame_flips();
+        }
         if (sFlipWriteBack) {
             zr_target_capture(frame, X1_FRAME_CAPTURE_FLIP);
         }

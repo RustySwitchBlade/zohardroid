@@ -211,6 +211,65 @@ fn vs_main(in: VertexIn) -> VertexOut {
     return place(in);
 }
 
+// What the short programs read, and no more (fs_plain): a chip that draws in tiles writes everything of a vertex to
+// memory before it draws, and reads it back.
+struct ShortOut {
+    @invariant @builtin(position) position: vec4f,
+    @location(0) uv: vec2f,
+    @location(1) @interpolate(linear) color: vec4f,
+}
+struct ShortFogOut {
+    @invariant @builtin(position) position: vec4f,
+    @location(0) uv: vec2f,
+    @location(1) @interpolate(linear) color: vec4f,
+    @location(2) @interpolate(linear) fog: f32,
+}
+struct FlatOut {
+    @invariant @builtin(position) position: vec4f,
+    @location(0) @interpolate(linear) color: vec4f,
+}
+struct FlatFogOut {
+    @invariant @builtin(position) position: vec4f,
+    @location(0) @interpolate(linear) color: vec4f,
+    @location(1) @interpolate(linear) fog: f32,
+}
+
+@vertex
+fn vs_short_fog(in: VertexIn) -> ShortFogOut {
+    var out: ShortFogOut;
+    out.position = place_position(in.position);
+    out.uv = in.uv;
+    out.color = in.color;
+    out.fog = in.fog;
+    return out;
+}
+
+@vertex
+fn vs_flat(in: VertexIn) -> FlatOut {
+    var out: FlatOut;
+    out.position = place_position(in.position);
+    out.color = in.color;
+    return out;
+}
+
+@vertex
+fn vs_flat_fog(in: VertexIn) -> FlatFogOut {
+    var out: FlatFogOut;
+    out.position = place_position(in.position);
+    out.color = in.color;
+    out.fog = in.fog;
+    return out;
+}
+
+@vertex
+fn vs_short(in: VertexIn) -> ShortOut {
+    var out: ShortOut;
+    out.position = place_position(in.position);
+    out.uv = in.uv;
+    out.color = in.color;
+    return out;
+}
+
 @vertex
 fn vs_second(in: VertexIn, second: SecondIn) -> VertexOut {
     var out = place(in);
@@ -1241,6 +1300,7 @@ fn fs_main(in: VertexOut) -> @location(0) vec4f {
 //   levels.z + alpha * levels.w         what the color is multiplied by (no factor, the alpha or FIX)
 //   bias.x                              the largest color
 //   bias.y up to bias.z                 the alphas that pass the test
+//   light.xyz                           the fog's color, as floats
 // The steps are those of layer_color, premultiplied and alpha_passes.
 fn short_shade(color: vec3f, alpha: f32) -> vec4f {
     let most = vec3f(draw.bias.x);
@@ -1252,7 +1312,7 @@ fn short_alpha(color_alpha: f32, texel_alpha: f32) -> f32 {
 }
 
 @fragment
-fn fs_plain(in: VertexOut) -> @location(0) vec4f {
+fn fs_plain(in: ShortOut) -> @location(0) vec4f {
     let texel = textureSample(tex, samp, in.uv);
     return short_shade(texel.rgb * in.color.rgb * 1.9921875, short_alpha(in.color.a, texel.a));
 }
@@ -1273,7 +1333,7 @@ fn fs_plain_looked_up(in: VertexOut) -> @location(0) vec4f {
 
 // With the alpha test: the glow leaves out the pixels with an alpha of 0.
 @fragment
-fn fs_plain_tested(in: VertexOut) -> @location(0) vec4f {
+fn fs_plain_tested(in: ShortOut) -> @location(0) vec4f {
     let texel = textureSample(tex, samp, in.uv);
     let alpha = short_alpha(in.color.a, texel.a);
     if (alpha < draw.bias.y || alpha >= draw.bias.z) {
@@ -1285,6 +1345,38 @@ fn fs_plain_tested(in: VertexOut) -> @location(0) vec4f {
 // Without a texture: every picture of a field has three or four over the whole picture that only write the alpha and
 // the mask.
 @fragment
-fn fs_flat(in: VertexOut) -> @location(0) vec4f {
+fn fs_flat(in: FlatOut) -> @location(0) vec4f {
     return short_shade(in.color.rgb, short_alpha(in.color.a, 0.0));
+}
+
+// The same with fog: whole fields lie in it.
+fn short_fogged(color: vec3f, fog: f32) -> vec3f {
+    return mix(bitcast<vec3f>(draw.light.xyz), min(color, vec3f(draw.bias.x)), clamp(fog, 0.0, 1.0));
+}
+
+@fragment
+fn fs_plain_fog(in: ShortFogOut) -> @location(0) vec4f {
+    let texel = textureSample(tex, samp, in.uv);
+    return short_shade(short_fogged(texel.rgb * in.color.rgb * 1.9921875, in.fog), short_alpha(in.color.a, texel.a));
+}
+
+@fragment
+fn fs_plain_fog_tested(in: ShortFogOut) -> @location(0) vec4f {
+    let texel = textureSample(tex, samp, in.uv);
+    let alpha = short_alpha(in.color.a, texel.a);
+    if (alpha < draw.bias.y || alpha >= draw.bias.z) {
+        discard;
+    }
+    return short_shade(short_fogged(texel.rgb * in.color.rgb * 1.9921875, in.fog), alpha);
+}
+
+@fragment
+fn fs_flat_fog(in: FlatFogOut) -> @location(0) vec4f {
+    return short_shade(short_fogged(in.color.rgb, in.fog), short_alpha(in.color.a, 0.0));
+}
+
+// For draws that write no color: the volumes of the shadows, which only count in the mask. With vs_depth.
+@fragment
+fn fs_none() -> @location(0) vec4f {
+    return vec4f(0.0);
 }

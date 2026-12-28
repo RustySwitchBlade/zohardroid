@@ -6,6 +6,7 @@
 #include "zr_dds.h"
 #include "zohar/zlog.h"
 #include "zohar/zmod.h"
+#include "zohar/zp.h"
 #include "zohar/zr.h"
 
 #include <algorithm>
@@ -102,6 +103,9 @@ struct State {
     std::unordered_set<std::string> none;
     std::unordered_set<std::string> base_none;
     bool unnamed_told = false; /* the log said once that an image without a path is left alone */
+    /* The sharp letters, bold and thin, and the sheets they are for. */
+    std::shared_ptr<ZrLetters> bold, thin;
+    std::vector<ZrLetterSheet> letter_sheets;
 };
 
 State *create() {
@@ -752,6 +756,49 @@ std::shared_ptr<const Picture> find(State *s, int width, int height, const uint8
     } else {
         s->none.insert(name);
     }
+    return picture;
+}
+
+void set_letters(State *s, ZrLetters *bold, ZrLetters *thin, const ZrLetterSheet *sheets, int count) {
+    std::shared_ptr<ZrLetters> kinds[2] = {{thin, zr_letters_close}, {bold, zr_letters_close}};
+    std::lock_guard<std::mutex> lock(s->mutex);
+    s->thin = std::move(kinds[0]);
+    s->bold = std::move(kinds[1]);
+    s->letter_sheets.assign(sheets, sheets + (sheets && count > 0 ? count : 0));
+}
+
+std::shared_ptr<const Picture> letters(State *s, int width, int height, const uint8_t *rgba, const ZrTwinImage *twin) {
+    /* A phone with little memory draws at low resolutions, where twice the size is enough: 8 MB a sheet in place of 32. */
+    static const int scale = zp_low_memory() ? 2 : 4;
+    if (!s || !twin || !twin->path || !rgba || width <= 0 || height <= 0 || width > 8192 / scale || height > 8192 / scale)
+        return nullptr;
+    std::shared_ptr<ZrLetters> kind;
+    ZrLetterSheet sheet = {};
+    {
+        std::lock_guard<std::mutex> lock(s->mutex);
+        for (const ZrLetterSheet &each : s->letter_sheets)
+            if (each.index == twin->index && std::strcmp(each.path, twin->path) == 0) {
+                sheet = each;
+                kind = each.bold ? s->bold : s->thin;
+                break;
+            }
+    }
+    if (!kind)
+        return nullptr;
+    const uint64_t begun = zp_time_ns();
+    auto picture = std::make_shared<Picture>();
+    picture->width = width * scale;
+    picture->height = height * scale;
+    picture->scale = scale;
+    picture->rgba.resize(rgba_chain_bytes(picture->width, picture->height, 1));
+    if (!zr_letters_draw(kind.get(), &sheet, width, height, rgba, scale, picture->rgba.data())) {
+        zlog_write(log_channel(), ZLOG_INFO, "sharp letters: %s sheet %d has other letters, left as it is", twin->path,
+                   twin->index);
+        return nullptr;
+    }
+    zlog_write(log_channel(), ZLOG_INFO, "sharp letters: %s sheet %d drawn %d times as large in %.1f ms", twin->path, twin->index,
+               scale,
+               static_cast<double>(zp_time_ns() - begun) / 1e6);
     return picture;
 }
 

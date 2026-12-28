@@ -240,4 +240,6 @@ const ZGameModule x2_game_module = {
     x2_debug_in_cutscene_view,
     0, /* autosave_behind: nothing is saved on leaving */
     0, /* play_held: the play time goes on */
+    0, /* letter_sheets: not described yet */
+    0,
 };

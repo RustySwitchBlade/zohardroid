@@ -233,6 +233,8 @@ bool zmod_list_font_shadow(const ZmodList *list);
  * priority): returns the value (0..4) of the highest valid mod that specifies font_margin, and 0
  * when none specifies it. */
 int zmod_list_font_margin(const ZmodList *list);
+/* Whether a valid mod of the list specifies it, 0 included. */
+bool zmod_list_has_font_margin(const ZmodList *list);
 /* Effective caption_background opacity (0..100) across an ordered list of active mods (lowest to
  * highest priority): returns the value of the highest valid mod that specifies caption_background
  * (true = 85, false = 0), and 0 when none specifies it. */

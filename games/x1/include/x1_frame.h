@@ -20,7 +20,8 @@
 #define X1_FRAME_CAPTURE_SCREEN_WORK 2
 #define X1_FRAME_CAPTURE_SCREEN_LAST 3
 /* Two more last-frame slots: the defocus keeps the pictures of the starts of the last two logic
- * frames and captures each drawn frame into the third (game_defocus.c). */
+ * frames and captures each drawn frame into the third (game_defocus.c; on a phone only while an
+ * effect reads them, zr_spares_captures). */
 #define X1_FRAME_CAPTURE_SCREEN_LAST_NEXT 5
 #define X1_FRAME_CAPTURE_SCREEN_LAST_BEFORE 6
 /* The picture between the two held ones that the frames between two logic frames read in place

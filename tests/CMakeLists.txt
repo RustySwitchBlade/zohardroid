@@ -1591,12 +1591,28 @@ target_include_directories(test_zr_services PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
 add_test(NAME test_zr_services_default COMMAND test_zr_services ${CMAKE_CURRENT_BINARY_DIR} default)
 set_tests_properties(test_zr_services_default PROPERTIES SKIP_RETURN_CODE 77 LABELS gpu)
 
+# The sharp letters with Episode I's table of places, on sheets made in the test.
+add_executable(test_zr_letters test_zr_letters.cpp ${PROJECT_SOURCE_DIR}/games/x1/port/x1_letters.c)
+target_link_libraries(test_zr_letters PRIVATE zohar_base zohar_stb zohar_warnings)
+target_include_directories(test_zr_letters PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} ${PROJECT_SOURCE_DIR}/games/x1/port)
+add_test(NAME test_zr_letters COMMAND test_zr_letters ${PROJECT_SOURCE_DIR})
+
 # The file of the draw states that a game used.
 add_executable(test_zr_state_store test_zr_state_store.cpp)
 target_link_libraries(test_zr_state_store PRIVATE zohar_warnings)
 target_include_directories(test_zr_state_store PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} ${PROJECT_SOURCE_DIR}/base/render/gpu
     ${PROJECT_SOURCE_DIR}/base/include)
 add_test(NAME test_zr_state_store COMMAND test_zr_state_store ${CMAKE_CURRENT_BINARY_DIR})
+
+# Framebuffers and views that are kept between pictures (ZOHAR_KEEP_FRAMEBUFFERS), against a made-up driver. The Vulkan
+# headers are those that come with SDL.
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND EXISTS "${SDL3_SOURCE_DIR}/src/video/khronos/vulkan/vulkan_core.h")
+    add_executable(test_zr_kept test_zr_kept.cpp)
+    target_link_libraries(test_zr_kept PRIVATE zohar_xxhash zohar_warnings)
+    target_include_directories(test_zr_kept PRIVATE ${PROJECT_SOURCE_DIR}/base/render/gpu ${PROJECT_SOURCE_DIR}/base/include)
+    target_include_directories(test_zr_kept SYSTEM PRIVATE ${SDL3_SOURCE_DIR}/src/video/khronos)
+    add_test(NAME test_zr_kept COMMAND test_zr_kept)
+endif()
 
 # Soft copies of the picture over itself, one by one and together (ZOHAR_SOFT_LAYERS).
 add_executable(test_zr_soft_layers test_zr_soft_layers.cpp)
@@ -1605,6 +1621,10 @@ target_include_directories(test_zr_soft_layers PRIVATE ${CMAKE_CURRENT_SOURCE_DI
 add_test(NAME test_zr_soft_layers COMMAND test_zr_soft_layers ${CMAKE_CURRENT_BINARY_DIR} default)
 set_tests_properties(test_zr_soft_layers PROPERTIES SKIP_RETURN_CODE 77 LABELS gpu)
 zohar_phone_test(test_zr_soft_layers ${CMAKE_CURRENT_BINARY_DIR} default)
+# The same over half floats, which a phone's target has with an effect that needs them.
+add_test(NAME test_zr_soft_layers_phone_floats COMMAND test_zr_soft_layers ${CMAKE_CURRENT_BINARY_DIR} default)
+set_tests_properties(test_zr_soft_layers_phone_floats PROPERTIES SKIP_RETURN_CODE 77 LABELS gpu
+    ENVIRONMENT "ZOHAR_PHONE_WAYS=1;ZOHAR_DROP_AT_END=1;ZOHAR_SMALL_TARGET=0")
 
 # The debug views of the picture: a known picture in every view, read back, and their actions.
 add_executable(test_zr_views test_zr_views.cpp)

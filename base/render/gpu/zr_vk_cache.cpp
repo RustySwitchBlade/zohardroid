@@ -1,8 +1,10 @@
+#include "zr_kept.h"
 #include "zr_vk_cache.h"
 #include "zr_vk_driver.h"
 
 #include "zohar/zlog.h"
 #include "zohar/zp.h"
+#include "zohar/zr_phone.h"
 
 #define VK_NO_PROTOTYPES
 #include <vulkan/vulkan_core.h>
@@ -87,6 +89,15 @@ std::atomic<PFN_vkDestroyDevice> g_destroy_device{nullptr};
 std::atomic<PFN_vkCreateGraphicsPipelines> g_graphics{nullptr};
 std::atomic<PFN_vkCreateComputePipelines> g_compute{nullptr};
 std::atomic<PFN_vkResetCommandPool> g_reset_pool{nullptr};
+std::atomic<PFN_vkCreateFramebuffer> g_create_framebuffer{nullptr};
+std::atomic<PFN_vkDestroyFramebuffer> g_destroy_framebuffer{nullptr};
+std::atomic<PFN_vkCreateImage> g_create_image{nullptr};
+std::atomic<PFN_vkCreateImageView> g_create_view{nullptr};
+std::atomic<PFN_vkDestroyImageView> g_destroy_view{nullptr};
+std::atomic<PFN_vkDestroyRenderPass> g_destroy_render_pass{nullptr};
+std::atomic<PFN_vkGetSwapchainImagesKHR> g_window_images{nullptr};
+std::atomic<PFN_vkCreateSwapchainKHR> g_create_swapchain{nullptr};
+std::atomic<PFN_vkDestroySwapchainKHR> g_destroy_swapchain{nullptr};
 
 int log_channel() {
     static const int channel = zlog_channel("gpu");
@@ -457,8 +468,209 @@ VKAPI_ATTR VkResult VKAPI_CALL reset_pool(VkDevice device, VkCommandPool pool, V
     return g_reset_pool.load()(device, pool, flags);
 }
 
+/* The library makes a framebuffer for each pass of each picture, and a view for each picture of the window, and destroys
+ * them when the picture is done. PowerVR's driver makes the memory of a pass with its framebuffer: on a GE8300 that is
+ * over a millisecond of the processor for each pass. So there they are kept, and the next picture gets them again. The
+ * way is ZOHAR_KEEP_FRAMEBUFFERS, 1 for other drivers too. */
+struct Store {
+    std::mutex mutex;
+    ZrKept framebuffers{64}, views{16};
+    std::unordered_map<uint64_t, uint64_t> window_images; /* a picture of the window: its swapchain */
+    bool on = false;
+    uint64_t asked = 0;
+};
+/* Never destroyed, as the pools' mutex. */
+Store &store() {
+    static Store &one = *new Store;
+    return one;
+}
+enum { kPartView, kPartRenderPass, kPartImage };
+
+template <typename T> uint64_t number(T handle) {
+    return reinterpret_cast<uint64_t>(handle);
+}
+
+void destroy_framebuffers(VkDevice device, const std::vector<uint64_t> &gone) {
+    for (uint64_t handle : gone)
+        g_destroy_framebuffer.load()(device, reinterpret_cast<VkFramebuffer>(handle), nullptr);
+}
+
+/* A view that goes for good, after the stored framebuffers made of it. With the store's mutex held. */
+void end_view(VkDevice device, uint64_t view) {
+    destroy_framebuffers(device, store().framebuffers.drop({kPartView, view}));
+    g_destroy_view.load()(device, reinterpret_cast<VkImageView>(view), nullptr);
+}
+
+void begin_store(VkPhysicalDevice physical) {
+    constexpr uint32_t kPowerVr = 0x1010;
+    VkPhysicalDeviceProperties p = {};
+    if (const auto properties = reinterpret_cast<PFN_vkGetPhysicalDeviceProperties>(
+            g_instance_proc.load()(g_instance.load(), "vkGetPhysicalDeviceProperties")))
+        properties(physical, &p);
+    const char *way = std::getenv("ZOHAR_KEEP_FRAMEBUFFERS");
+    std::lock_guard<std::mutex> lock(store().mutex);
+    store().on = way ? way[0] != '0' : p.vendorID == kPowerVr && zr_phone_ways();
+}
+
+void end_store(VkDevice device) {
+    std::lock_guard<std::mutex> lock(store().mutex);
+    if (!store().on)
+        return;
+    destroy_framebuffers(device, store().framebuffers.drain());
+    for (uint64_t view : store().views.drain())
+        g_destroy_view.load()(device, reinterpret_cast<VkImageView>(view), nullptr);
+    store().window_images.clear();
+    store().on = false;
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL create_framebuffer(VkDevice device, const VkFramebufferCreateInfo *info,
+                                                  const VkAllocationCallbacks *allocator, VkFramebuffer *out) {
+    std::lock_guard<std::mutex> lock(store().mutex);
+    if (!store().on || info->pNext || info->flags || allocator)
+        return g_create_framebuffer.load()(device, info, allocator, out);
+    ZrKept::Key key = {number(info->renderPass), info->width, info->height, info->layers};
+    std::vector<ZrKept::Part> parts = {{kPartRenderPass, number(info->renderPass)}};
+    for (uint32_t i = 0; i < info->attachmentCount; i++) {
+        key.push_back(number(info->pAttachments[i]));
+        parts.push_back({kPartView, number(info->pAttachments[i])});
+    }
+    ZrKept &kept = store().framebuffers;
+    if (++store().asked == 6000)
+        zlog_write(log_channel(), ZLOG_INFO, "framebuffers: 6000 asked for, %llu made; views of the window: %llu made, %llu used again",
+                   static_cast<unsigned long long>(kept.made()), static_cast<unsigned long long>(store().views.made()),
+                   static_cast<unsigned long long>(store().views.taken()));
+    if (const uint64_t handle = kept.take(key)) {
+        *out = reinterpret_cast<VkFramebuffer>(handle);
+        return VK_SUCCESS;
+    }
+    const VkResult result = g_create_framebuffer.load()(device, info, nullptr, out);
+    if (result == VK_SUCCESS)
+        kept.add(number(*out), std::move(key), std::move(parts));
+    return result;
+}
+
+VKAPI_ATTR void VKAPI_CALL destroy_framebuffer(VkDevice device, VkFramebuffer framebuffer,
+                                               const VkAllocationCallbacks *allocator) {
+    std::lock_guard<std::mutex> lock(store().mutex);
+    if (!store().on || framebuffer == VK_NULL_HANDLE || allocator) {
+        g_destroy_framebuffer.load()(device, framebuffer, allocator);
+        return;
+    }
+    destroy_framebuffers(device, store().framebuffers.give_back(number(framebuffer)));
+}
+
+/* The views of the window's pictures. The others live as long as their textures. */
+VKAPI_ATTR VkResult VKAPI_CALL create_view(VkDevice device, const VkImageViewCreateInfo *info,
+                                           const VkAllocationCallbacks *allocator, VkImageView *out) {
+    std::lock_guard<std::mutex> lock(store().mutex);
+    const auto *usage = static_cast<const VkImageViewUsageCreateInfo *>(info->pNext);
+    if (!store().on || allocator || !store().window_images.count(number(info->image)) ||
+        (usage && (usage->sType != VK_STRUCTURE_TYPE_IMAGE_VIEW_USAGE_CREATE_INFO || usage->pNext)))
+        return g_create_view.load()(device, info, allocator, out);
+    ZrKept::Key key = {number(info->image), info->flags, static_cast<uint64_t>(info->viewType),
+                       static_cast<uint64_t>(info->format), static_cast<uint64_t>(info->components.r),
+                       static_cast<uint64_t>(info->components.g), static_cast<uint64_t>(info->components.b),
+                       static_cast<uint64_t>(info->components.a), info->subresourceRange.aspectMask,
+                       info->subresourceRange.baseMipLevel, info->subresourceRange.levelCount,
+                       info->subresourceRange.baseArrayLayer, info->subresourceRange.layerCount, usage ? 1u : 0u,
+                       usage ? usage->usage : 0u};
+    if (const uint64_t handle = store().views.take(key)) {
+        *out = reinterpret_cast<VkImageView>(handle);
+        return VK_SUCCESS;
+    }
+    const VkResult result = g_create_view.load()(device, info, nullptr, out);
+    if (result == VK_SUCCESS)
+        store().views.add(number(*out), std::move(key), {{kPartImage, number(info->image)}});
+    return result;
+}
+
+VKAPI_ATTR void VKAPI_CALL destroy_view(VkDevice device, VkImageView view, const VkAllocationCallbacks *allocator) {
+    std::lock_guard<std::mutex> lock(store().mutex);
+    if (!store().on || view == VK_NULL_HANDLE || allocator) {
+        g_destroy_view.load()(device, view, allocator);
+        return;
+    }
+    for (uint64_t gone : store().views.give_back(number(view)))
+        end_view(device, gone);
+}
+
+VKAPI_ATTR void VKAPI_CALL destroy_render_pass(VkDevice device, VkRenderPass pass, const VkAllocationCallbacks *allocator) {
+    std::lock_guard<std::mutex> lock(store().mutex);
+    if (store().on && pass != VK_NULL_HANDLE)
+        destroy_framebuffers(device, store().framebuffers.drop({kPartRenderPass, number(pass)}));
+    g_destroy_render_pass.load()(device, pass, allocator);
+}
+
+/* A picture of a window that is no more: its stored views, and the framebuffers made of those. */
+void end_window_image(VkDevice device, uint64_t image) {
+    for (uint64_t view : store().views.drop({kPartImage, image}))
+        end_view(device, view);
+}
+
+/* The pictures of a window that goes, or is made anew. */
+void end_window(VkDevice device, VkSwapchainKHR swapchain) {
+    auto &images = store().window_images;
+    for (auto at = images.begin(); at != images.end();) {
+        if (at->second != number(swapchain)) {
+            ++at;
+            continue;
+        }
+        end_window_image(device, at->first);
+        at = images.erase(at);
+    }
+}
+
+/* When a picture could not be shown, Android's loader destroys all pictures of that window by itself and tells nobody.
+ * The driver may then give the handle of one to a new image: the views stored for the old one must not be found for it. */
+VKAPI_ATTR VkResult VKAPI_CALL create_image(VkDevice device, const VkImageCreateInfo *info,
+                                            const VkAllocationCallbacks *allocator, VkImage *out) {
+    const VkResult result = g_create_image.load()(device, info, allocator, out);
+    if (result != VK_SUCCESS)
+        return result;
+    std::lock_guard<std::mutex> lock(store().mutex);
+    if (store().window_images.erase(number(*out)))
+        end_window_image(device, number(*out));
+    return result;
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL window_images(VkDevice device, VkSwapchainKHR swapchain, uint32_t *count, VkImage *images) {
+    const VkResult result = g_window_images.load()(device, swapchain, count, images);
+    std::lock_guard<std::mutex> lock(store().mutex);
+    if (!store().on || !images || (result != VK_SUCCESS && result != VK_INCOMPLETE))
+        return result;
+    for (uint32_t i = 0; i < *count; i++) {
+        const auto [at, added] = store().window_images.try_emplace(number(images[i]), number(swapchain));
+        if (added || at->second == number(swapchain))
+            continue;
+        end_window_image(device, at->first); /* the handle of a destroyed one, see create_image */
+        at->second = number(swapchain);
+    }
+    return result;
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL create_swapchain(VkDevice device, const VkSwapchainCreateInfoKHR *info,
+                                                const VkAllocationCallbacks *allocator, VkSwapchainKHR *out) {
+    {
+        std::lock_guard<std::mutex> lock(store().mutex);
+        if (store().on && info->oldSwapchain != VK_NULL_HANDLE)
+            end_window(device, info->oldSwapchain);
+    }
+    return g_create_swapchain.load()(device, info, allocator, out);
+}
+
+VKAPI_ATTR void VKAPI_CALL destroy_swapchain(VkDevice device, VkSwapchainKHR swapchain,
+                                             const VkAllocationCallbacks *allocator) {
+    {
+        std::lock_guard<std::mutex> lock(store().mutex);
+        if (store().on && swapchain != VK_NULL_HANDLE)
+            end_window(device, swapchain);
+    }
+    g_destroy_swapchain.load()(device, swapchain, allocator);
+}
+
 VKAPI_ATTR void VKAPI_CALL destroy_device(VkDevice device, const VkAllocationCallbacks *allocator) {
     end(device);
+    end_store(device);
     {
         std::lock_guard<std::mutex> lock(g_pools_mutex);
         g_pools.clear();
@@ -469,8 +681,10 @@ VKAPI_ATTR void VKAPI_CALL destroy_device(VkDevice device, const VkAllocationCal
 VKAPI_ATTR VkResult VKAPI_CALL create_device(VkPhysicalDevice physical, const VkDeviceCreateInfo *info,
                                              const VkAllocationCallbacks *allocator, VkDevice *device) {
     const VkResult result = g_create_device.load()(physical, info, allocator, device);
-    if (result == VK_SUCCESS)
+    if (result == VK_SUCCESS) {
         begin(physical, *device);
+        begin_store(physical);
+    }
     return result;
 }
 
@@ -497,6 +711,24 @@ PFN_vkVoidFunction ours(const char *name, PFN_vkVoidFunction driver) {
         return instead(driver, g_compute, &create_compute);
     if (!std::strcmp(name, "vkResetCommandPool"))
         return instead(driver, g_reset_pool, &reset_pool);
+    if (!std::strcmp(name, "vkCreateFramebuffer"))
+        return instead(driver, g_create_framebuffer, &create_framebuffer);
+    if (!std::strcmp(name, "vkDestroyFramebuffer"))
+        return instead(driver, g_destroy_framebuffer, &destroy_framebuffer);
+    if (!std::strcmp(name, "vkCreateImage"))
+        return instead(driver, g_create_image, &create_image);
+    if (!std::strcmp(name, "vkCreateImageView"))
+        return instead(driver, g_create_view, &create_view);
+    if (!std::strcmp(name, "vkDestroyImageView"))
+        return instead(driver, g_destroy_view, &destroy_view);
+    if (!std::strcmp(name, "vkDestroyRenderPass"))
+        return instead(driver, g_destroy_render_pass, &destroy_render_pass);
+    if (!std::strcmp(name, "vkGetSwapchainImagesKHR"))
+        return instead(driver, g_window_images, &window_images);
+    if (!std::strcmp(name, "vkCreateSwapchainKHR"))
+        return instead(driver, g_create_swapchain, &create_swapchain);
+    if (!std::strcmp(name, "vkDestroySwapchainKHR"))
+        return instead(driver, g_destroy_swapchain, &destroy_swapchain);
     if (!std::strcmp(name, "vkDestroyDevice"))
         return instead(driver, g_destroy_device, &destroy_device);
     if (!std::strcmp(name, "vkGetDeviceProcAddr"))

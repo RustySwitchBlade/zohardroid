@@ -6,7 +6,9 @@
  * the driver's functions by name with dlsym. The link (base/CMakeLists.txt, --wrap=dlsym) hands that one call to
  * this file, which answers for the functions that make a device and its pipelines and puts a cache of its own
  * where the library gave none. It also has the pools of command buffers give their memory back now and then, which
- * the library never asks for (reset_pool). Everything else goes to the driver untouched.
+ * the library never asks for (reset_pool), and keeps the framebuffers of the passes and the views of the window's pictures
+ * from one picture to the next for PowerVR's driver, which takes a millisecond to make one (zr_kept.h; ZOHAR_KEEP_FRAMEBUFFERS).
+ * For that it sees images, views, render passes and swapchains come and go. Everything else goes to the driver untouched.
  *
  * The cache is <data>/cache/shaders/<name>.vkcache. It is written by a thread of its own while pipelines are
  * being built and once more when they are done, first to another file that then takes its place, so the program
