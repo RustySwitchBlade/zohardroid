@@ -137,6 +137,14 @@ add_executable(test_update test_update.cpp)
 target_link_libraries(test_update PRIVATE zohar_update_core zohar_warnings)
 target_include_directories(test_update PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
 add_test(NAME test_update COMMAND test_update)
+# The Flash content library (SWF validation, natural sorting, ZIP import, zip-slip, state.toml).
+zohar_test(test_flash_library test_flash_library.cpp)
+target_link_libraries(test_flash_library PRIVATE zohar_flash_library miniz)
+# The isolated Flash player module (zohar-flash): skips (77) when zohar-flash is not built.
+zohar_test(test_flash_module test_flash_module.cpp ${PROJECT_SOURCE_DIR}/app/flash/flash_module.cpp)
+target_link_libraries(test_flash_module PRIVATE zohar_app_headers SDL3::SDL3)
+zohar_flash_copy_module(test_flash_module)
+set_tests_properties(test_flash_module PROPERTIES SKIP_RETURN_CODE 77)
 # The mod module: manifests, discovery, the active list, conflicts, mounting and the generated
 # layer with a small game of its own.
 zohar_test(test_zmod test_zmod.cpp)
@@ -376,15 +384,18 @@ if(Python3_FOUND)
                  -DCOMPONENT=${ZOHAR_PACKAGE_COMPONENT} -DSTRIP=${ZOHAR_PACKAGE_STRIP}
                  -P ${PROJECT_SOURCE_DIR}/cmake/PackageArchive.cmake)
         set_tests_properties(package_archive PROPERTIES FIXTURES_SETUP release_archive)
-        # A build with the movie decoding library must carry it, as every release does.
-        set(_archive_movies "")
+        # A build with the movie decoding library or the Flash player module must carry them, as every release does.
+        set(_archive_expect "")
         if(ZOHAR_HAVE_FFMPEG)
-            set(_archive_movies --expect-movies)
+            list(APPEND _archive_expect --expect-movies)
+        endif()
+        if(ZOHAR_HAVE_FLASH)
+            list(APPEND _archive_expect --expect-flash)
         endif()
         add_test(NAME legal_scan_archive COMMAND ${Python3_EXECUTABLE} ${PROJECT_SOURCE_DIR}/tools/ci/legal_scan.py archive
                  --repo ${PROJECT_SOURCE_DIR} --text ${PROJECT_SOURCE_DIR}/games/x1/text --text ${PROJECT_SOURCE_DIR}/games/x2/text
                  --text ${PROJECT_SOURCE_DIR}/games/x3/text
-                 --forbid-path ${CMAKE_BINARY_DIR} --forbid-path ${ZOHAR_DEP_CACHE} ${_archive_movies}
+                 --forbid-path ${CMAKE_BINARY_DIR} --forbid-path ${ZOHAR_DEP_CACHE} ${_archive_expect}
                  ${ZOHAR_PACKAGE_FILE})
         set_tests_properties(legal_scan_archive PROPERTIES FIXTURES_REQUIRED release_archive)
     endif()
@@ -549,6 +560,11 @@ if(TARGET zohar_x1_main AND ZOHAR_GAME_LINK_TESTS)
     add_dependencies(test_x1_text zohar_x1_project_pack)
     get_target_property(_zohar_folder zohar BINARY_DIR)
     add_test(NAME test_x1_text COMMAND test_x1_text ${_zohar_folder}/x1.project.zpk ${CMAKE_CURRENT_BINARY_DIR})
+
+    # Bounded PS2 message string copy/concat helpers and translated UI buffer sizes (#149).
+    add_executable(test_x1_text_overflow test_x1_text_overflow.c)
+    target_link_libraries(test_x1_text_overflow PRIVATE zohar_x1_main zohar_x1_port zohar_x1_flags zohar_base)
+    add_test(NAME test_x1_text_overflow COMMAND test_x1_text_overflow)
 
     # The Xbox button symbols: the rewrite of the texts, the glyphs and the painted pictures.
     add_executable(test_x1_buttons test_x1_buttons.c)
@@ -1707,7 +1723,7 @@ if(TARGET zohar_x2_port)
     # The script debugger and the detectors, on the game's own script machine. The whole game goes in, as it
     # goes into the program.
     if(ZOHAR_GAME_LINK_TESTS)
-        foreach(_test test_x2_script_debug test_x2_detectors test_x2_probes test_x2_step test_x2_debug_actions test_x2_render test_x2_episode1_saves test_x2_quick_heal test_x2_cheats test_x2_mef_draw test_x2_objx)
+        foreach(_test test_x2_script_debug test_x2_detectors test_x2_probes test_x2_step test_x2_debug_actions test_x2_render test_x2_episode1_saves test_x2_quick_heal test_x2_cheats test_x2_mef_draw test_x2_objx test_x2_battle_guards)
             zohar_test(${_test} ${_test}.c)
             foreach(_unit port main ov01 ov02)
                 target_link_libraries(${_test} PRIVATE "$<LINK_LIBRARY:WHOLE_ARCHIVE,zohar_x2_${_unit}>")

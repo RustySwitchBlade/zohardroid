@@ -204,6 +204,7 @@ if(ANDROID AND CMAKE_SYSTEM_PROCESSOR STREQUAL "aarch64")
     set(_lzma_arm64 ON)
     enable_language(ASM)
 endif()
+set(MINIZ_ARCHIVE_APIS ON CACHE BOOL "" FORCE)
 set(MINIZ_DEFLATE_APIS ON CACHE BOOL "" FORCE)
 add_subdirectory("${libchdr_SOURCE_DIR}/deps/lzma-25.01" "${CMAKE_BINARY_DIR}/_deps/chdr-lzma" EXCLUDE_FROM_ALL)
 target_include_directories(chdr-lzma SYSTEM PUBLIC "${libchdr_SOURCE_DIR}/deps/lzma-25.01/include") # also read by zd_packed.cpp

@@ -449,6 +449,16 @@ void zr_2d_set_state(ZrFrame *f, const ZrState *state);
  * sets it around the draws of an element and sets ZR_ANCHOR_CENTRE again after them. A frame
  * starts with ZR_ANCHOR_CENTRE. Accepts a null frame. */
 void zr_frame_set_anchor(ZrFrame *f, int anchor);
+/* Smooth depth-plane feathering for depth-tested screen defocus / blur draws at raised internal
+ * resolution (zr_frame_soft_copies > 1): softens the binary PS2 depth-plane cutoff across walls,
+ * floors, and ceilings in linear view distance while preserving bit-exact original-resolution
+ * rendering. Accepts a null frame. A frame starts with ZR_DEPTH_FEATHER_OFF. */
+enum { ZR_DEPTH_FEATHER_OFF = 0, ZR_DEPTH_FEATHER_FAR = 1, ZR_DEPTH_FEATHER_NEAR = 2, ZR_DEPTH_FEATHER_FAR_MASK = 3 };
+void zr_frame_set_depth_feather(ZrFrame *f, int mode);
+/* Whether the feathering above is drawn in this frame: at raised internal resolution, and not on a phone. There each
+ * change to a pass that reads the depth stores the picture and loads it again, and the soft copies are laid over it
+ * together (ZOHAR_SOFT_LAYERS). ZOHAR_NO_DEPTH_FEATHER=0 or 1 overrides it. */
+bool zr_frame_feathers_depth(const ZrFrame *f);
 /* A rectangle between two corners. It takes color, depth and fog from the second corner. */
 void zr_2d_sprite(ZrFrame *f, const Zr2dVertex corners[2]);
 void zr_2d_triangles(ZrFrame *f, const Zr2dVertex *vertices, int count);

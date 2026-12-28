@@ -272,7 +272,8 @@ void RC_CCONV game_loaded(int result, const char *, rc_client_t *client, void *)
     write_list();
     rc_client_user_game_summary_t summary = {};
     g_run->m->rc_client_get_user_game_summary(client, &summary);
-    zlog_write(g_run->log, ZLOG_INFO, "%u of %u unlocked, %u the port cannot check",
+    zlog_write(g_run->log, summary.num_unsupported_achievements > 0 ? ZLOG_WARN : ZLOG_INFO, /* a report holds the warnings */
+               "%u of %u unlocked, %u the port cannot check",
                summary.num_unlocked_achievements, summary.num_core_achievements, summary.num_unsupported_achievements);
     std::string text = ui_format("achievements.loaded", {std::to_string(summary.num_unlocked_achievements),
                                                          std::to_string(summary.num_core_achievements)});
