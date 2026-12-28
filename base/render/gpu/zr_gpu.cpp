@@ -7390,7 +7390,11 @@ static void step_over(ZrGpuDevice *d, const char *step, uint64_t version, bool w
 bool zr_gpu_lighting_known_bad(const char *adapter, const char *driver) {
     /* Compiling the lighting's program ends the process in the driver's compiler (QGLCLinkProgram). Seen on a Galaxy
      * Note 20 5G (issue 2 of Zohardroid); Godot leaves its large programs out for the same compiler. */
-    return std::strstr(adapter, "Adreno (TM) 650") && std::strstr(driver, "EV031.32.02.");
+    if (std::strstr(adapter, "Adreno (TM) 650") && std::strstr(driver, "EV031.32.02."))
+        return true;
+    /* The driver gives up on that program after six seconds, and the device is lost with it: the game closes. Seen each time
+     * on a Umidigi A3S (1.11@5425693), at the start and over a running game. */
+    return std::strstr(adapter, "PowerVR Rogue GE8300") && std::strncmp(driver, "1.11@", 5) == 0;
 }
 
 bool zr_gpu_soft_particles(const ZrGpuDevice *d) {

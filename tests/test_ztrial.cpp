@@ -183,6 +183,9 @@ void test_known_drivers() {
     ZTEST_CHECK(!zr_gpu_lighting_known_bad("Adreno (TM) 650", ""));
     ZTEST_CHECK(!zr_gpu_lighting_known_bad("Adreno (TM) 740", words));
     ZTEST_CHECK(!zr_gpu_lighting_known_bad("Mali-G715", "v1.r54p1"));
+    ZTEST_CHECK(zr_gpu_lighting_known_bad("PowerVR Rogue GE8300", "1.11@5425693"));
+    ZTEST_CHECK(!zr_gpu_lighting_known_bad("PowerVR Rogue GE8300", "1.15@6133109"));
+    ZTEST_CHECK(!zr_gpu_lighting_known_bad("PowerVR Rogue GE8320", "1.11@5425693"));
     ZTEST_CHECK(zr_gpu_vertex_stage_known_bad("PowerVR Rogue GE8300"));
     ZTEST_CHECK(zr_gpu_vertex_stage_known_bad("PowerVR Rogue GE8320"));
     ZTEST_CHECK(zr_gpu_vertex_stage_known_bad("PowerVR Rogue GM9446"));
