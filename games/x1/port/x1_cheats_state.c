@@ -10,6 +10,7 @@
 static int s_no_damage;
 static int s_infinite_ep;
 static int s_max_ap;
+static int s_start_ap;
 static int s_max_boost;
 static int s_always_crit;
 static int s_one_hit_kill;
@@ -70,6 +71,13 @@ bool x1_cheat_max_ap(void) {
 }
 void x1_cheat_set_max_ap(bool enabled) {
     store_flag(&s_max_ap, enabled);
+}
+
+bool x1_cheat_start_ap(void) {
+    return load_flag(&s_start_ap);
+}
+void x1_cheat_set_start_ap(bool enabled) {
+    store_flag(&s_start_ap, enabled);
 }
 
 bool x1_cheat_max_boost(void) {
@@ -167,6 +175,7 @@ void x1_cheats_reset(void) {
     x1_cheat_set_no_damage(false);
     x1_cheat_set_infinite_ep(false);
     x1_cheat_set_max_ap(false);
+    x1_cheat_set_start_ap(false);
     x1_cheat_set_max_boost(false);
     x1_cheat_set_always_crit(false);
     x1_cheat_set_one_hit_kill(false);

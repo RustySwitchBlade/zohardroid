@@ -18,5 +18,7 @@ void field_register_options(ZcfgRegistry *r, FieldOptions *out) {
     out->cheat_money = zcfg_register_bool(r, "cheat.money", false, &now);
     out->cheat_points = zcfg_register_bool(r, "cheat.points", false, &now);
     out->cheat_level = zcfg_register_bool(r, "cheat.level", false, &now);
+    out->cheat_start_ap = zcfg_register_bool(r, "cheat.start_ap", false, &now);
+    out->cheat_max_ap = zcfg_register_bool(r, "cheat.max_ap", false, &now);
     out->cheat_items = zcfg_register_bool(r, "cheat.items", false, &now);
 }

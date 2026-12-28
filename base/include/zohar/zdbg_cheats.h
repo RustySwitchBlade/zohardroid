@@ -110,6 +110,10 @@ typedef struct ZdbgCheatsBackend {
  * (flags = 0, visible to all players without debug.tester_tools). Main thread. */
 void zdbg_cheats_register(const ZdbgCheatsBackend *backend);
 
+/* Switches the toggle with this id of the registered panel, for a setting that stands for it. False when the running
+ * game has none of that id. Main thread. */
+bool zdbg_cheats_set_toggle(const char *id, bool enabled);
+
 ZOHAR_EXTERN_C_END
 
 #endif

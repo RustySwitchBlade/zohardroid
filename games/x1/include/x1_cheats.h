@@ -24,6 +24,9 @@ void x1_cheat_set_infinite_ep(bool enabled);
 bool x1_cheat_max_ap(void);
 void x1_cheat_set_max_ap(bool enabled);
 
+bool x1_cheat_start_ap(void);
+void x1_cheat_set_start_ap(bool enabled);
+
 bool x1_cheat_max_boost(void);
 void x1_cheat_set_max_boost(bool enabled);
 

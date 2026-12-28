@@ -387,6 +387,7 @@ static void test_state_and_reset(void) {
     ZTEST_CHECK(!x1_cheat_no_damage());
     ZTEST_CHECK(!x1_cheat_infinite_ep());
     ZTEST_CHECK(!x1_cheat_max_ap());
+    ZTEST_CHECK(!x1_cheat_start_ap());
     ZTEST_CHECK(!x1_cheat_max_boost());
     ZTEST_CHECK(!x1_cheat_always_crit());
     ZTEST_CHECK(!x1_cheat_one_hit_kill());
@@ -584,6 +585,27 @@ static void test_max_ap_and_max_boost(void) {
     ZTEST_CHECK_EQ(party.up.dblActKind, 4);
     x1_calcTurnStart(&enemy.unit);
     ZTEST_CHECK_EQ(enemy.up.dblActKind, 4);
+
+    /* Start AP: unitParaInit gives the party 6 AP and an enemy none; the first turn stays at 6, and the next one adds the
+     * usual 4 to what is left. Without it the first turn has 4. */
+    x1_cheat_set_max_ap(false);
+    setup_org_member(1, 500, 500, 20, 20);
+    x1_unitParaInit(&party.unit, 1, 0);
+    x1_calcTurnStart(&party.unit);
+    ZTEST_CHECK_EQ(party.work.up->dblActKind, 4);
+    x1_cheat_set_start_ap(true);
+    x1_unitParaInit(&party.unit, 1, 0);
+    ZTEST_CHECK_EQ(party.work.up->dblActKind, 6);
+    x1_calcTurnStart(&party.unit);
+    ZTEST_CHECK_EQ(party.work.up->dblActKind, 6);
+    x1_calcAp(&party.unit, -6);
+    x1_calcTurnStart(&party.unit);
+    ZTEST_CHECK_EQ(party.work.up->dblActKind, 4);
+    x1_unitParaInit(&enemy.unit, 33, 1);
+    ZTEST_CHECK_EQ(enemy.work.up->dblActKind, 0);
+    x1_calcTurnStart(&enemy.unit);
+    ZTEST_CHECK_EQ(enemy.work.up->dblActKind, 4);
+    x1_cheat_set_start_ap(false);
 
     /* Max Boost: unitParaInit sets bcValue=3 for flag=0 (party), NOT for flag=1 (enemy). */
     x1_cheat_set_max_boost(true);

@@ -664,7 +664,8 @@ void x1_unitParaInit(BattleUnit *unit, int charaId, int flag) {
     dst = up->wpnSlotValue;
     wp = up->weaponId;
     wct = x1_calcWct(unit);
-    up->dblActKind = 0;
+    /* The first turn adds its AP to these, up to 6 (calcAp). */
+    up->dblActKind = flag == 0 && x1_cheat_start_ap() ? 6 : 0;
     up->waitCount = wct;
     up->waitCountBase = wct;
     up->turnBias = 0;

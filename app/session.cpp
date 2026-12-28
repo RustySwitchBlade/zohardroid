@@ -32,6 +32,7 @@
 #include "zohar/za_dev.h"
 #include "zohar/zcfg.h"
 #include "zohar/zdbg.h"
+#include "zohar/zdbg_cheats.h"
 #include "zohar/zdbg_content.h"
 #include "zohar/zdbg_freecam.h"
 #include "zohar/zdbg_world.h"
@@ -1060,6 +1061,9 @@ ZcfgOption *g_cheat_money = nullptr;
 ZcfgOption *g_cheat_points = nullptr;
 ZcfgOption *g_cheat_level = nullptr;
 ZcfgOption *g_cheat_items = nullptr;
+/* These two are switches inside the game's own battle rules, set when the setting changes. */
+ZcfgOption *g_cheat_start_ap = nullptr;
+ZcfgOption *g_cheat_max_ap = nullptr;
 const char *g_cheat_game = "";
 
 void cheats_turn(int log) {
@@ -1068,13 +1072,20 @@ void cheats_turn(int log) {
     static bool items_were_on = false;
     const auto on = [](ZcfgOption *o) { return o && zcfg_get_bool(o); };
     const bool health = on(g_cheat_health), money = on(g_cheat_money), points = on(g_cheat_points),
-               level = on(g_cheat_level), items = on(g_cheat_items);
+               level = on(g_cheat_level), items = on(g_cheat_items), start_ap = on(g_cheat_start_ap),
+               max_ap = on(g_cheat_max_ap);
     /* The requests themselves are not logged: which cheats are on is, when that changes. */
     static int were_on = 0;
-    const int are_on = health | money << 1 | points << 2 | level << 3 | items << 4;
-    if (are_on != were_on)
-        zlog_write(log, ZLOG_INFO, "cheats on:%s%s%s%s%s%s", health ? " health" : "", money ? " money" : "",
-                   points ? " points" : "", level ? " level" : "", items ? " items" : "", are_on ? "" : " none");
+    const int are_on =
+        health | money << 1 | points << 2 | level << 3 | items << 4 | start_ap << 5 | max_ap << 6, changed = are_on ^ were_on;
+    if (changed & 1 << 5)
+        zdbg_cheats_set_toggle("start_ap", start_ap);
+    if (changed & 1 << 6)
+        zdbg_cheats_set_toggle("max_ap", max_ap);
+    if (changed)
+        zlog_write(log, ZLOG_INFO, "cheats on:%s%s%s%s%s%s%s%s", health ? " health" : "", money ? " money" : "",
+                   points ? " points" : "", level ? " level" : "", items ? " items" : "",
+                   start_ap ? " start_ap" : "", max_ap ? " max_ap" : "", are_on ? "" : " none");
     were_on = are_on;
     if (items && !items_were_on)
         next_item = 1;
@@ -2193,6 +2204,8 @@ int app_run_session(const AppArgs &args) {
     g_cheat_points = field_options.cheat_points;
     g_cheat_level = field_options.cheat_level;
     g_cheat_items = field_options.cheat_items;
+    g_cheat_start_ap = field_options.cheat_start_ap;
+    g_cheat_max_ap = field_options.cheat_max_ap;
     g_cheat_game = game->id;
     run.quick_heal_on = quick_heal_on;
     run.quick_heal_priority = quick_heal_priority;

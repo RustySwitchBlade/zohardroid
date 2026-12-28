@@ -496,6 +496,7 @@ static void drain_queue(void) {
 TOGGLE_CB(no_damage)
 TOGGLE_CB(infinite_ep)
 TOGGLE_CB(max_ap)
+TOGGLE_CB(start_ap)
 TOGGLE_CB(max_boost)
 TOGGLE_CB(always_crit)
 TOGGLE_CB(one_hit_kill)
@@ -677,6 +678,8 @@ void x1_cheats_register(void) {
          cb_set_no_damage},
         {"infinite_ep", "cheats.toggle.infinite_ep", "cheats.toggle.infinite_ep.help", ZDBG_CHEAT_COMBAT,
          cb_get_infinite_ep, cb_set_infinite_ep},
+        {"start_ap", "cheats.toggle.start_ap", "cheats.toggle.start_ap.help", ZDBG_CHEAT_COMBAT, cb_get_start_ap,
+         cb_set_start_ap},
         {"max_ap", "cheats.toggle.max_ap", "cheats.toggle.max_ap.help", ZDBG_CHEAT_COMBAT, cb_get_max_ap,
          cb_set_max_ap},
         {"max_boost", "cheats.toggle.max_boost", "cheats.toggle.max_boost.help", ZDBG_CHEAT_COMBAT, cb_get_max_boost,

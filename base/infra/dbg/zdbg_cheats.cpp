@@ -571,6 +571,17 @@ void draw_cheats_panel(void *user) {
 
 } // namespace
 
+bool zdbg_cheats_set_toggle(const char *id, bool enabled) {
+    bool found = false;
+    for (const auto &[panel, state] : panels_store())
+        for (const ToggleEntry &toggle : state->toggles)
+            if (id && toggle.id == id && toggle.set) {
+                toggle.set(state->user, enabled);
+                found = true;
+            }
+    return found;
+}
+
 void zdbg_cheats_register(const ZdbgCheatsBackend *backend) {
     if (!backend || !backend->panel_id || !backend->panel_id[0])
         return;
