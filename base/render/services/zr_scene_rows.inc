@@ -277,6 +277,12 @@ void compute_row(StageWork &work, RowJob &job) {
     }
     job.first_low = job.alpha_low = 255;
     job.first_high = job.alpha_high = 0;
+    if (job.drawn && !second_strip && job.run->state.mask_write == ZR_MASK_FROM_ALPHA)
+        for (uint32_t i = 0; i < left; i++)
+            if (!(flags[i] & 1u)) {
+                job.first_low = std::min<int>(job.first_low, device[i].a);
+                job.first_high = std::max<int>(job.first_high, device[i].a);
+            }
     if (!job.drawn || !second_strip)
         return;
     if (!own_second)
@@ -292,6 +298,35 @@ void compute_row(StageWork &work, RowJob &job) {
         job.alpha_low = std::min<int>(job.alpha_low, second[i].a);
         job.alpha_high = std::max<int>(job.alpha_high, second[i].a);
     }
+}
+
+/* Whether first strips of these vertex alphas change nothing that their second strips leave to be seen: mixed in with an
+ * alpha of 0, they leave the color as it is, and the second strip, drawn on the very same pixels, writes the alpha again.
+ * Episode I's event scenes have hundreds of such pieces of glass, whose own surface is faded out under its highlight. */
+bool first_unseen(const ZrState &first, const ZrState &second, int first_high) {
+    return first_high == 0 && first.blend == ZR_BLEND_NORMAL && !first.depth_write && first.alpha_test == ZR_ATEST_ALWAYS &&
+           first.mask_write == ZR_MASK_KEEP &&
+           (first.texture.kind == ZR_TEXTURE_NONE || !first.texture_alpha || first.texture_function == ZR_TFX_MODULATE) &&
+           second.alpha_test == ZR_ATEST_ALWAYS && second.depth_test == first.depth_test && !second.depth_write &&
+           second.mask_test == first.mask_test && second.mask_write != ZR_MASK_FROM_ALPHA &&
+           second.scissor_enable == first.scissor_enable &&
+           (!first.scissor_enable || std::memcmp(second.scissor, first.scissor, sizeof(first.scissor)) == 0) &&
+           ((second.color_mask & ZR_WRITE_A) || !(first.color_mask & ZR_WRITE_A));
+}
+
+/* Whether strips that take the mask from their alpha give the same picture when all pixels that set it are drawn before all
+ * that clear it. The shadow on a ground does: it darkens a pixel by its alpha and clears the mask there, and one that sets
+ * the mask has an alpha of 1, which darkens nothing. Where only pixels with the mask set are drawn, one that sets it found
+ * it set already, so that the first strip that darkens a pixel is the only one in either order. Without that test two
+ * strips show at a pixel only where they lie on the same spot of the ground, and take the same alpha from the shadow. */
+bool darkens_once(const ZrState &state, int vertex_high) {
+    /* A test that no pixel passes, and that keeps nothing but the depth of those that fail, is no test. */
+    const bool all = (state.alpha_test == ZR_ATEST_ALWAYS && !state.depth_write) ||
+                     (state.alpha_test == ZR_ATEST_NEVER && state.alpha_fail == ZR_AFAIL_COLOR_ONLY);
+    return all && state.mask_write == ZR_MASK_FROM_ALPHA && state.mask_test != ZR_MASKTEST_WHERE_CLEAR &&
+           state.blend == ZR_BLEND_DARKEN && vertex_high <= 128 &&
+           (state.texture.kind == ZR_TEXTURE_NONE ||
+            (state.texture.kind != ZR_TEXTURE_IMAGE && state.texture_function == ZR_TFX_MODULATE));
 }
 
 /* Draws a computed row into the frame. */
@@ -333,7 +368,10 @@ void emit_row(ZrFrame *f, Scene &scene, RowJob &job) {
                            (over.alpha_test == ZR_ATEST_ALWAYS ||
                             (over.alpha_fail == ZR_AFAIL_KEEP && over.mask_write == ZR_MASK_KEEP &&
                              (!(over.color_mask & ZR_WRITE_A) || (state.color_mask & ZR_WRITE_A))));
-    const bool together = one_draw && (!second_strip || (covers && lies_over));
+    static const bool joins = zr_phone_way("ZOHAR_ROW_JOINS");
+    const bool unseen = joins && second_strip && first_unseen(state, over, job.first_high);
+    const bool together = (one_draw && (!second_strip || (covers && lies_over))) || unseen ||
+                          (joins && !second_strip && darkens_once(state, job.first_high));
     const uint32_t parts = together ? 1 : drawn;
     if (job.strips > 1) {
         stats.rows++;
@@ -341,6 +379,17 @@ void emit_row(ZrFrame *f, Scene &scene, RowJob &job) {
     }
     zr_frame_scene_item(f, job.record, job.family);
     const uint32_t *corners = job.triangles.data();
+    if (unseen) {
+        zr_frame_scene_surface_outputs(f, false);
+        zr_frame_scene_reflect(f, 0);
+        zr_frame_scene_contact(f, 0);
+        zr_frame_scene_lighting_number(f, 0);
+        zr_frame_scene_state(f, &over);
+        zr_frame_scene_row(f, job.second.data(), corners, static_cast<uint32_t>(job.corners), nullptr);
+        stats.draws += drawn;
+        (pr.reflect ? stats.reflection_strips : stats.highlight_strips) += drawn;
+        return;
+    }
     for (uint32_t k = 0; k < parts; k++) {
         const size_t begin = together ? 0 : job.begins[k];
         const size_t end = together || k + 1 == drawn ? job.corners : job.begins[k + 1];
