@@ -86,6 +86,9 @@ struct Cmd {
     bool world_effect = false;
     /* True when the draw's ZrState had alpha_fail == ZR_AFAIL_KEEP (no inverted companion draw). */
     bool alpha_fail_keep = false;
+    /* The draw leaves every color as it is: it darkens by an alpha that its test only lets through where it is 1 (the half of
+     * a projected shadow that sets the mask). */
+    bool color_idle = false;
     /* Optional smooth depth-plane feathering for screen defocus / blur at hi-res (ZR_DEPTH_FEATHER_). */
     uint8_t depth_feather = ZR_DEPTH_FEATHER_OFF;
     /* Capture, PageBegin, Glow, Copies and Downsample: the slot (Downsample's source is from_slot). */
@@ -588,6 +591,7 @@ struct ZrContext {
     /* Per command of the frame being executed: 1 for a capture that a later capture of the same frame
      * replaces before anything reads the slot (find_dead_captures). */
     std::vector<uint8_t> dead_captures;
+    std::vector<uint8_t> unseen_draws; /* find_unseen_draws, or empty */
     std::vector<int8_t> open_pages;
     /* Automatic Z-Prepass scratch: 1 for each draw already rasterised in its pass's depth prepass,
      * the sorted draw indices per epoch, and the epochs planned for the open pass. */
@@ -1247,6 +1251,13 @@ int emit(ZrFrame *f, int topology, uint32_t first, uint32_t count, bool indexed,
         /* A draw that continues the previous one with the same state extends it, unless the
          * debug views keep the frame and the draws come from different items, or only one of the
          * two carries positions of the frame before. */
+        const ZrGpuDrawParams &test = drawn[k]->params;
+        const bool color_idle =
+            variant.desc.blend_enable && variant.desc.blend_a == ZR_SEL_CD && variant.desc.blend_b == ZR_SEL_ZERO &&
+            variant.desc.blend_c == ZR_SEL_AS && variant.desc.blend_d == ZR_SEL_ZERO && !second &&
+            test.alpha_test == ZR_ATEST_GEQUAL && test.alpha_ref >= 128 && !test.alpha_test_invert && vertex_high <= 128 &&
+            (f->state.texture.kind == ZR_TEXTURE_NONE || !f->state.texture_alpha ||
+             (f->state.texture.kind != ZR_TEXTURE_IMAGE && f->state.texture_function == ZR_TFX_MODULATE));
         if (drawn_count == 1 && !f->commands.empty() && static_cast<int64_t>(f->commands.size()) != f->keep_command) {
             Cmd &last = f->commands.back();
             if (last.type == CmdType::Draw && last.indexed == indexed && last.card == card && last.layer == f->layer &&
@@ -1263,6 +1274,7 @@ int emit(ZrFrame *f, int topology, uint32_t first, uint32_t count, bool indexed,
                 last.sampler2 == sampler2 && same_bytes(last.desc, variant.desc) &&
                 same_params_but_alpha(last.params, variant.params)) {
                 last.count += count;
+                last.color_idle = last.color_idle && color_idle;
                 last.params.vertex_alpha_high =
                     std::max(last.params.vertex_alpha_high, variant.params.vertex_alpha_high);
                 continue;
@@ -1287,6 +1299,7 @@ int emit(ZrFrame *f, int topology, uint32_t first, uint32_t count, bool indexed,
         cmd.anchor = draw_anchor;
         cmd.world_effect = f->emit_world_effect;
         cmd.alpha_fail_keep = alpha_fail_keep;
+        cmd.color_idle = color_idle;
         cmd.depth_feather = draw_depth_feather;
         cmd.surface = f->emit_surface;
         cmd.surface_outputs = f->emit_scene && f->surface_outputs;
@@ -1672,6 +1685,96 @@ void find_dead_captures(const std::vector<Cmd> &commands, std::vector<uint8_t> &
             break;
         default: break;
         }
+    }
+}
+
+/* Moves the frame's first auxiliary target before everything else it draws, when it takes nothing from the frame: the shadow
+ * map of a projected shadow, which the game draws between the models and the ground's shadow. The game target's pass is
+ * then not left in the middle, for which a phone's chip writes the whole picture, its depth and its mask to memory and reads
+ * them back. */
+void draw_aux_first(std::vector<Cmd> &commands) {
+    size_t from = 0;
+    for (; from < commands.size() && commands[from].type != CmdType::AuxBegin; from++) {
+        const Cmd &c = commands[from];
+        if (c.type == CmdType::PageBegin || (c.type == CmdType::Draw && (c.texture.kind == ZR_TEXTURE_AUX || c.texture2.kind == ZR_TEXTURE_AUX)))
+            return;
+    }
+    if (from == 0 || from >= commands.size())
+        return;
+    size_t end = from + 1;
+    for (; end < commands.size() && commands[end].type != CmdType::AuxEnd; end++) {
+        const Cmd &c = commands[end];
+        const auto own = [](const ZrTextureRef &t) { return t.kind == ZR_TEXTURE_NONE || t.kind == ZR_TEXTURE_IMAGE; };
+        if (c.type != CmdType::Draw && c.type != CmdType::Clear)
+            return;
+        if (c.type == CmdType::Draw && (!own(c.texture) || !own(c.texture2)))
+            return;
+    }
+    if (end >= commands.size())
+        return;
+    std::rotate(commands.begin(), commands.begin() + static_cast<std::ptrdiff_t>(from),
+                commands.begin() + static_cast<std::ptrdiff_t>(end) + 1);
+}
+
+/* Marks the draws into the game target that leave nothing behind: they write no color and no depth, and the alpha, the mask
+ * and its mark that they write are replaced over the whole picture before anything reads them. The original prepares the
+ * mask anew for each light's shadow, also where no ground takes one. */
+void find_unseen_draws(const std::vector<Cmd> &commands, const std::vector<ZrGpuVertex> &vertices, int width, int height,
+                       std::vector<uint8_t> &unseen) {
+    unseen.assign(commands.size(), 0);
+    bool alpha = true, mask = true, mark = true; /* whether something after the command reads them */
+    bool aside = false;                          /* in an auxiliary target or a page */
+    for (size_t i = commands.size(); i-- > 0;) {
+        const Cmd &c = commands[i];
+        if (c.type == CmdType::AuxEnd || c.type == CmdType::PageEnd)
+            aside = true;
+        if (c.type != CmdType::Draw || aside) {
+            /* An auxiliary target has a mask of its own, and its draws nothing of the game target's. */
+            if (c.type == CmdType::AuxBegin)
+                aside = false;
+            else if (c.type == CmdType::PageBegin || c.type == CmdType::PageEnd) {
+                aside = c.type == CmdType::PageEnd;
+                alpha = mask = mark = true;
+            } else if (!aside && c.type == CmdType::Clear && c.clear_color)
+                alpha = mask = mark = false;
+            else if (!aside && c.type == CmdType::Capture)
+                alpha = true;
+            else if (!aside && c.type != CmdType::Clear && c.type != CmdType::AuxEnd)
+                alpha = mask = mark = true;
+            continue;
+        }
+        const ZrGpuPipelineDesc &d = c.desc;
+        const bool once = d.mask_test == ZR_MASK_TEST_ONCE;
+        const bool sets_set = d.mask_test == ZR_MASK_TEST_SET && d.mask_write == ZR_MASK_WRITE_SET;
+        const bool colors = (d.color_mask & ZR_COLOR_MASK_RGB) && !c.color_idle;
+        const bool writes_alpha = (d.color_mask & ZR_COLOR_MASK_ALPHA) != 0;
+        const bool writes_mask = d.mask_write != ZR_MASK_WRITE_KEEP && !sets_set;
+        const bool writes_mark = once || d.mask_write == ZR_MASK_WRITE_FRESH;
+        if (d.has_depth && !d.depth_write && !colors && !(writes_alpha && alpha) && !(writes_mask && mask) && !(writes_mark && mark)) {
+            unseen[i] = 1;
+            continue;
+        }
+        /* One sprite over the whole target, every pixel of it. */
+        if (c.count == 6 && !c.indexed && !c.card && !c.scene && d.topology == ZR_TOPOLOGY_TRIANGLES && !d.blend_enable &&
+            d.depth_test == ZR_DEPTH_ALWAYS && d.mask_test == ZR_MASK_TEST_OFF && c.params.alpha_test == ZR_ATEST_ALWAYS &&
+            c.params.scissor_enable == 0 && c.texture.kind == ZR_TEXTURE_NONE && static_cast<size_t>(c.first) + 6 <= vertices.size()) {
+            const ZrGpuVertex *v = vertices.data() + c.first;
+            const ZrGpuVertex &a = v[0], &b = v[5];
+            bool whole = std::ceil(a.x) <= 0.0f && std::ceil(a.y) <= 0.0f && std::ceil(b.x) >= static_cast<float>(width) &&
+                         std::ceil(b.y) >= static_cast<float>(height);
+            for (int k = 0; k < 6; k++) {
+                const bool right = k == 1 || k == 4 || k == 5, low = k == 2 || k == 3 || k == 5;
+                whole = whole && v[k].x == (right ? b.x : a.x) && v[k].y == (low ? b.y : a.y);
+            }
+            if (whole) {
+                alpha = alpha && !writes_alpha;
+                mask = mask && d.mask_write == ZR_MASK_WRITE_KEEP;
+                mark = mark && d.mask_write != ZR_MASK_WRITE_FRESH;
+            }
+        }
+        alpha = alpha || (d.blend_enable && d.blend_c == ZR_SEL_AD);
+        mask = mask || d.mask_test != ZR_MASK_TEST_OFF;
+        mark = mark || once;
     }
 }
 
@@ -2780,6 +2883,14 @@ void ZrContext::execute(ZrFrame *frame) {
     ZrGpuTexture *page_color = nullptr;
     bool page_is_native = false;
     /* The views draw the frame again from its captures, so they keep every one. */
+    /* At the original size alone, where a unit of the drawing space is a pixel, and without the passes between the commands. */
+    static const bool aux_first = zr_phone_way("ZOHAR_AUX_FIRST"), drops_unseen = zr_phone_way("ZOHAR_DROP_UNSEEN");
+    const bool plain_frame = !kept && output_set <= 0 && scene_point == SIZE_MAX;
+    if (aux_first && plain_frame)
+        draw_aux_first(frame->commands);
+    unseen_draws.clear();
+    if (drops_unseen && plain_frame && target_width == space_width && target_height == ZR_GAME_HEIGHT)
+        find_unseen_draws(frame->commands, frame->vertices, target_width, target_height, unseen_draws);
     if (kept)
         dead_captures.assign(frame->commands.size(), 0);
     else
@@ -3447,7 +3558,7 @@ void ZrContext::execute(ZrFrame *frame) {
             break;
         }
         case CmdType::Draw: {
-            if (aux_failed)
+            if (aux_failed || (!unseen_draws.empty() && unseen_draws[command]))
                 break;
             ZrGpuTexture *texture = resolve_draw_texture(cmd);
             if (cmd.texture.kind != ZR_TEXTURE_NONE && !texture)
