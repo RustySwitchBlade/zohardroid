@@ -1891,6 +1891,7 @@ struct ZrGpuStates {
     bool playing = false; /* the start is over: a state is compiled when it is drawn with, and noted */
     std::chrono::steady_clock::time_point begun, looked;
     std::vector<std::unique_ptr<Later>> later;
+    size_t known = 0; /* so many at the front of them are known to be drawn with (state_known) */
     std::unordered_map<uint64_t, Later *> by_key;
     size_t next = 0;
     std::mutex mutex;
@@ -1898,6 +1899,13 @@ struct ZrGpuStates {
     std::vector<std::thread> builders;
     std::string to_write;
     bool stop = false;
+    /* The last pictures were a movie, a title or a loading screen: few draws. What is not known to be needed is compiled
+     * then alone. quiet_since: such pictures in a row. drawn: the draws since the last picture (publish_stats). */
+    bool quiet = true;
+    int quiet_since = 0;
+    uint64_t drawn = 0;
+    static constexpr uint64_t kQuietDraws = 40;
+    static constexpr int kQuietPictures = 20;
     int built = 0, being_built = 0;
     int soon_done = 0, soon_total = 0; /* those that the start waits for */
 };
@@ -1928,8 +1936,10 @@ static bool state_known(const ZrGpuStates *s, uint64_t key, unsigned *second) {
 }
 
 /* A builder's thread: compiles what waits. The first one then writes the file whenever it is handed over. They give way to
- * the threads of the game: with three of them everything is there after half a minute, before most players have a game
- * loaded. */
+ * the threads of the game, but share the memory with them: three at work took a quarter of the pictures of an event scene,
+ * one a tenth of a field's. So the others help with what is known to be drawn with, some seconds, and leave the rest to the
+ * first one, which goes on with it while little is drawn (quiet). A state of the rest that is drawn with before that is
+ * compiled there and then, and known from the next start on. */
 static void states_build(ZrGpuDevice *d, ZrGpuStates *s, std::fenv_t mode, bool writes) {
     zp_thread_set_name("states");
     std::fesetenv(&mode); /* what is compiled depends on it */
@@ -1942,7 +1952,9 @@ static void states_build(ZrGpuDevice *d, ZrGpuStates *s, std::fenv_t mode, bool 
     while (!s->stop) {
         while (s->next < s->later.size() && s->later[s->next]->stage != ZrGpuStates::kWaits)
             s->next++;
-        if (s->next < s->later.size()) {
+        if (!writes && s->next >= s->known)
+            break;
+        if (s->next < s->known || (s->next < s->later.size() && s->quiet)) {
             ZrGpuStates::Later &one = *s->later[s->next];
             one.stage = ZrGpuStates::kBeingBuilt;
             s->being_built++;
@@ -1958,7 +1970,7 @@ static void states_build(ZrGpuDevice *d, ZrGpuStates *s, std::fenv_t mode, bool 
         }
         if (!writes)
             break;
-        if (!told && !s->later.empty() && s->being_built == 0) {
+        if (!told && !s->later.empty() && s->being_built == 0 && s->next >= s->later.size()) {
             told = true;
             zlog_write(log_channel(), ZLOG_INFO, "states: the other %d were compiled while the game ran, %.0f s", s->built,
                        std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count());
@@ -4320,6 +4332,12 @@ void end_frame(ZrGpuDevice *d) {
     }
 }
 
+/* Counts draws for the threads that compile states (ZrGpuStates.quiet). */
+void note_drawn(ZrGpuDevice *d, uint64_t draws) {
+    if (d->states)
+        d->states->drawn += draws;
+}
+
 /* Hands the counters gathered since the last time to the inspector. */
 void publish_stats(ZrGpuDevice *d) {
     d->stats.textures = d->live_textures;
@@ -4339,6 +4357,7 @@ void publish_stats(ZrGpuDevice *d) {
         std::lock_guard<std::mutex> lock(last_stats.mutex);
         last_stats.stats = d->stats;
     }
+    note_drawn(d, d->stats.draws);
     d->stats = ZrGpuStats{};
 }
 
@@ -7026,12 +7045,13 @@ int zr_gpu_warm_draw_programs(ZrGpuDevice *d, const ZrGpuWarmDesc *desc, bool (*
                     prepare_spec(all[k].second, later->prep);
                     d->states->by_key.emplace(later->prep.key, later.get());
                     d->states->later.push_back(std::move(later));
+                    d->states->known += all[k].first != UINT_MAX ? 1 : 0;
                 }
                 zlog_write(log_channel(), ZLOG_INFO,
                            "states: %zu that earlier sessions needed at once compiled in %.0f ms, %zu others follow while the "
-                           "game runs",
+                           "game runs, %zu of them known",
                            soon, std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count(),
-                           all.size() - soon);
+                           all.size() - soon, d->states->known);
             }
         }
         const size_t wave_job_target = between ? static_cast<size_t>(warm_threads) * 2u : SIZE_MAX;
@@ -9324,6 +9344,15 @@ void zr_gpu_submit_scene(ZrGpuDevice *d) {
 int zr_gpu_present(ZrGpuDevice *d, ZrGpuTexture *game_target, const ZrGpuPresentDesc *desc) {
     if (d->states && d->states->playing) {
         const auto now = std::chrono::steady_clock::now();
+        ZrGpuStates *s = d->states;
+        s->quiet_since = s->drawn < ZrGpuStates::kQuietDraws ? s->quiet_since + 1 : 0;
+        s->drawn = 0;
+        const bool quiet = s->quiet_since >= ZrGpuStates::kQuietPictures;
+        if (quiet != s->quiet) {
+            std::lock_guard<std::mutex> lock(s->mutex);
+            s->quiet = quiet;
+            s->changed.notify_all();
+        }
         if (now - d->states->looked >= std::chrono::seconds(10)) {
             d->states->looked = now;
             save_states(d, false);
