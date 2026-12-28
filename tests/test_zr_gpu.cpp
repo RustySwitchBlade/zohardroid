@@ -299,6 +299,84 @@ static void warm_up_check(int preference) {
     zr_gpu_destroy(warm);
 }
 
+/* ---- A start by the file of the states that earlier ones drew with (ZOHAR_STATE_STORE, on the phones whose driver keeps
+ * nothing): the same pictures as without it, the same answers of the tests of the device while states wait for their first
+ * draw, and an end while they are still being compiled ---- */
+static void states_check(int preference, const std::string &folder) {
+    const std::string file = folder + "/test_gpu_" + std::to_string(preference) + ".states";
+    std::remove(file.c_str());
+    const int set = (1 << ZR_GPU_OUTPUT_BASE_COLOR) | (1 << ZR_GPU_OUTPUT_MOTION);
+    /* The states of the warm-up's own list, which the first start leaves in the file. */
+    auto plain_draws = [](ZrGpuDevice *d) {
+        ZrGpuTexture *target = zr_gpu_texture_create(d, W, H, ZR_GPU_FORMAT_RGBA8, ZR_GPU_USAGE_TARGET);
+        ZrGpuTexture *z = zr_gpu_texture_create(d, W, H, ZR_GPU_FORMAT_DEPTH24_STENCIL8, ZR_GPU_USAGE_TARGET);
+        ZrGpuClear clear = {};
+        clear.clear_color = clear.clear_depth = true;
+        zr_gpu_pass_begin(d, target, z, &clear);
+        for (int k = 0; k < 4; k++) {
+            ZrGpuPipelineDesc desc = {};
+            desc.color_mask = ZR_COLOR_MASK_RGB | ZR_COLOR_MASK_ALPHA;
+            desc.has_depth = 1;
+            desc.depth_test = ZR_DEPTH_GEQUAL;
+            desc.depth_write = static_cast<uint8_t>(k < 2 ? 1 : 0);
+            desc.dither = static_cast<uint8_t>(k & 1);
+            if (k >= 2) {
+                desc.blend_enable = 1;
+                desc.blend_a = ZR_SEL_CS;
+                desc.blend_b = ZR_SEL_CD;
+                desc.blend_c = ZR_SEL_AS;
+                desc.blend_d = ZR_SEL_CD;
+            }
+            std::vector<ZrGpuVertex> v;
+            quad(v, 0, 0, W, H, 1000000, 90, 80, 70, 100);
+            const ZrGpuDrawParams params = default_params();
+            const uint32_t first = zr_gpu_vertices(d, v.data(), static_cast<uint32_t>(v.size()));
+            zr_gpu_draw(d, zr_gpu_pipeline_get(d, &desc), nullptr, 0, first, static_cast<uint32_t>(v.size()), &params);
+        }
+        zr_gpu_pass_end(d);
+        zr_gpu_flush(d);
+        zr_gpu_texture_destroy(d, z);
+        zr_gpu_texture_destroy(d, target);
+    };
+    ZrGpuDevice *usual = zr_gpu_create(nullptr, 0, 0, preference);
+    ZTEST_CHECK(usual != nullptr);
+    if (!usual)
+        return;
+    const bool second = zr_gpu_second_layers_supported(usual), lit = zr_gpu_lighting_supported(usual);
+    const bool outputs = zr_gpu_outputs_supported(usual, set);
+    const std::vector<uint8_t> picture = session_frame(usual, outputs ? set : 0, lit, second);
+    ZrGpuWarmDesc desc = {};
+    desc.dither = 1;
+    desc.soft_particle = 1;
+    for (int start = 0; start < 3; start++) {
+        ztest_setenv("ZOHAR_STATE_STORE", file.c_str());
+        ZrGpuDevice *d = zr_gpu_create(nullptr, 0, 0, preference);
+        ztest_unsetenv("ZOHAR_STATE_STORE");
+        ZTEST_CHECK(d != nullptr);
+        if (!d)
+            break;
+        ZTEST_CHECK_EQ(zr_gpu_second_layers_supported(d), second);
+        desc.second = second ? 1 : 0;
+        const int built = zr_gpu_warm_draw_programs(d, &desc, nullptr, nullptr);
+        /* From the second start on, the file says what is needed at once, and the rest is not waited for. */
+        if (start > 0)
+            ZTEST_CHECK_EQ(built, 0);
+        ZTEST_CHECK_EQ(zr_gpu_warm_draw_programs(d, &desc, nullptr, nullptr), 0);
+        if (start < 2) {
+            /* Not asked before the start: a setting changed over the game. */
+            ZTEST_CHECK_EQ(zr_gpu_outputs_supported(d, set), outputs);
+            ZTEST_CHECK_EQ(zr_gpu_lighting_supported(d), lit);
+            plain_draws(d);
+            ZTEST_CHECK(session_frame(d, outputs ? set : 0, lit, second) == picture);
+            ZTEST_CHECK_EQ(zr_gpu_warm_draw_programs(d, &desc, nullptr, nullptr), 0);
+        }
+        ZTEST_CHECK_EQ(zr_gpu_error_count(d), 0);
+        zr_gpu_destroy(d); /* the third one with its states under way */
+    }
+    zr_gpu_destroy(usual);
+    std::remove(file.c_str());
+}
+
 /* ---- The warm-up as a session asks for it, through the render services: only where it pays
  * (Direct3D 12, or as ZOHAR_GPU_WARM says), once, with the lit programs once the lighting is per
  * pixel or the shadows are dynamic, with those of the reflections' outputs only for a game whose
@@ -1693,6 +1771,7 @@ int main(int argc, char **argv) {
     zr_gpu_destroy(dev);
 
     warm_up_check(preference);
+    states_check(preference, argc > 1 ? argv[1] : ".");
     context_warm_up_check(preference);
     ZTEST_END();
 }

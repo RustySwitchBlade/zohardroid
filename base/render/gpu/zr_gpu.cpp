@@ -1,6 +1,7 @@
 /* The GPU device layer on wgpu-native. The only file that includes the graphics library's header. */
 #include "zohar/zr_gpu.h"
 #include "zr_gpu_styled.h"
+#include "zr_state_store.h"
 #include "zr_vk_cache.h"
 #include "zr_vk_memory.h"
 #include "zr_wgsl_drop.h"
@@ -27,6 +28,9 @@
 #ifdef __linux__
 #include <dirent.h>
 #include <unistd.h>
+#ifdef __ANDROID__
+#include <sys/resource.h>
+#endif
 #endif
 
 #include <algorithm>
@@ -40,11 +44,15 @@
 #include <cstdlib>
 #include <cstring>
 #include <deque>
+#include <condition_variable>
+#include <filesystem>
+#include <memory>
 #include <mutex>
 #include <numeric>
 #include <string>
 #include <thread>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 #if defined(__x86_64__) || defined(_M_X64) || defined(__i386__) || defined(_M_IX86)
@@ -345,8 +353,13 @@ struct ZrGpuShadowMap {
     bool wide_owners = false; /* false: R8Uint (owners <= 255), true: R16Uint */
 };
 
+struct ZrGpuStates;
+
 struct ZrGpuPipeline {
-    WGPURenderPipeline pipeline = nullptr;
+    WGPURenderPipeline pipeline = nullptr; /* null while waiting is set */
+    uint64_t key = 0;                      /* pipeline_handle_key */
+    bool noted = false;                    /* drawn with, as ZrGpuStates knows */
+    std::shared_ptr<void> waiting; /* a PreparedDrawPipeline, compiled when it is first drawn with (pipeline_ready) */
     ZrGpuPipelineDesc desc = {};
     uint32_t stencil_reference = 0;
     bool uses_reference = false; /* the mask test or write reads the stencil reference */
@@ -557,6 +570,9 @@ struct ZrGpuDevice {
     /* The library's pipelines by the key of their mask class: states that differ only in the
      * mask reference share one. */
     std::unordered_map<uint64_t, WGPURenderPipeline> handles;
+    /* What this device needed at earlier starts, where the driver cannot keep what it compiles (or null). */
+    ZrGpuStates *states = nullptr;
+    std::string driver_words;
     std::mutex computes_mutex;
     std::vector<ZrGpuCompute *> computes;
     /* The draw programs of the pipelines made (zr_gpu_program_count). */
@@ -1765,6 +1781,233 @@ struct PreparedDrawPipeline {
     DrawProgram program = {};
 };
 
+static WGPURenderPipeline build_render_pipeline_handle(WGPUDevice device, const PreparedDrawPipeline &prep);
+
+/* The states of the draws on a driver that cannot be given back what it compiled (zr_state_store.h). A start compiles
+ * those that earlier sessions drew with in their first seconds, while the player waits. A thread compiles the others
+ * while the game runs, those used before first, and a draw that comes sooner compiles its own. The store and
+ * later with what follows it are used under the mutex once the start is over. */
+} // namespace
+
+struct ZrGpuStates {
+    /* States used within this many seconds of the start are waited for, up to so many: about a second. The next ones come
+     * first in the background, which has them by the time the logos are over. */
+    static constexpr unsigned kSoon = 15;
+    static constexpr size_t kMostSoon = 12;
+    enum Stage { kWaits, kBeingBuilt, kBuilt, kTaken };
+    struct Later {
+        PreparedDrawPipeline prep;
+        WGPURenderPipeline handle = nullptr;
+        Stage stage = kWaits;
+    };
+    ZrStateStore store;
+    bool playing = false; /* the start is over: a state is compiled when it is drawn with, and noted */
+    std::chrono::steady_clock::time_point begun, looked;
+    std::vector<std::unique_ptr<Later>> later;
+    std::unordered_map<uint64_t, Later *> by_key;
+    size_t next = 0;
+    std::mutex mutex;
+    std::condition_variable changed;
+    std::vector<std::thread> builders;
+    std::string to_write;
+    bool stop = false;
+    int built = 0, being_built = 0;
+};
+
+namespace {
+
+
+/* The states that Episode I drew with in a hundred places, scenes and battles at the original's picture, by key, and those
+ * of the title screen (zr_state_list.inc): what a first start goes by, until the game has a list of its own. */
+struct KnownState {
+    uint64_t key;
+    unsigned second;
+};
+constexpr KnownState kKnownStates[] = {
+#include "zr_state_list.inc"
+};
+
+/* How soon after a start a state is needed: as earlier sessions found, or as the list above says. */
+static bool state_known(const ZrGpuStates *s, uint64_t key, unsigned *second) {
+    if (s->store.find(key, second))
+        return true;
+    for (const KnownState &known : kKnownStates)
+        if (known.key == key) {
+            *second = known.second;
+            return true;
+        }
+    return false;
+}
+
+/* A builder's thread: compiles what waits. The first one then writes the file whenever it is handed over. They give way to
+ * the threads of the game: with three of them everything is there after half a minute, before most players have a game
+ * loaded. */
+static void states_build(ZrGpuDevice *d, ZrGpuStates *s, std::fenv_t mode, bool writes) {
+    zp_thread_set_name("states");
+    std::fesetenv(&mode); /* what is compiled depends on it */
+#ifdef __ANDROID__
+    setpriority(PRIO_PROCESS, static_cast<id_t>(gettid()), 10);
+#endif
+    const auto start = std::chrono::steady_clock::now();
+    bool told = false;
+    std::unique_lock<std::mutex> lock(s->mutex);
+    while (!s->stop) {
+        while (s->next < s->later.size() && s->later[s->next]->stage != ZrGpuStates::kWaits)
+            s->next++;
+        if (s->next < s->later.size()) {
+            ZrGpuStates::Later &one = *s->later[s->next];
+            one.stage = ZrGpuStates::kBeingBuilt;
+            s->being_built++;
+            lock.unlock();
+            WGPURenderPipeline handle = build_render_pipeline_handle(d->device, one.prep);
+            lock.lock();
+            one.handle = handle;
+            one.stage = ZrGpuStates::kBuilt;
+            s->being_built--;
+            s->built++;
+            s->changed.notify_all();
+            continue;
+        }
+        if (!writes)
+            break;
+        if (!told && !s->later.empty() && s->being_built == 0) {
+            told = true;
+            zlog_write(log_channel(), ZLOG_INFO, "states: the other %d were compiled while the game ran, %.0f s", s->built,
+                       std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count());
+        }
+        if (!s->to_write.empty()) {
+            /* Some kilobytes: whoever needs the mutex meanwhile waits less than a frame. */
+            ZrStateStore::write(s->store.path(), s->to_write);
+            s->to_write.clear();
+            continue;
+        }
+        s->changed.wait(lock);
+    }
+}
+
+/* The device whose states are noted, for the end of the program, which does not take the device apart. */
+static std::atomic<ZrGpuDevice *> g_states_device{nullptr};
+
+/* Whether the player starts with a driver that keeps nothing: then the file of its states is taken. ZOHAR_STATE_STORE=0
+ * leaves it, 1 takes it with every driver, and a path is that of another file (tests). */
+static void open_states(ZrGpuDevice *d) {
+#ifdef __ANDROID__
+    const bool wanted = zr_vk_cache::keeps_nothing();
+#else
+    const bool wanted = false;
+#endif
+    const char *env = std::getenv("ZOHAR_STATE_STORE");
+    const bool own_file = env && env[0] == '/';
+    if (env ? env[0] != '1' && !own_file : !wanted)
+        return;
+    std::string file = own_file ? env : "";
+    if (!own_file) {
+        char root[1024];
+        if (zp_path(ZP_PATH_CACHE, root, sizeof(root)) != Z_OK)
+            return;
+        const std::string folder = std::string(root) + "shaders";
+        std::error_code failed;
+        std::filesystem::create_directories(folder, failed);
+        if (failed)
+            return;
+        file = folder + "/game.states";
+    }
+    char version[64];
+    std::snprintf(version, sizeof(version), "%016llx %zu",
+                  static_cast<unsigned long long>(XXH3_64bits(zr_gpu_shader_draw, std::strlen(zr_gpu_shader_draw))),
+                  sizeof(ZrGpuPipelineDesc));
+    d->states = new ZrGpuStates;
+    g_states_device.store(d);
+    d->states->store.open(file, std::string(d->info.adapter) + " " + d->driver_words + " " + version);
+}
+
+/* Hands the file over for writing when something new is in it. now: written before this returns. */
+static void save_states(ZrGpuDevice *d, bool now) {
+    ZrGpuStates *s = d->states;
+    if (!s)
+        return;
+    {
+        std::lock_guard<std::mutex> lock(s->mutex);
+        if (!s->store.dirty() && !(now && !s->to_write.empty()))
+            return;
+        s->to_write = s->store.text();
+        if (now || s->builders.empty()) {
+            ZrStateStore::write(s->store.path(), s->to_write);
+            s->to_write.clear();
+            return;
+        }
+    }
+    s->changed.notify_all();
+}
+
+static void close_states(ZrGpuDevice *d) {
+    ZrGpuStates *s = d->states;
+    if (!s)
+        return;
+    g_states_device.store(nullptr);
+    {
+        std::lock_guard<std::mutex> lock(s->mutex);
+        s->stop = true;
+    }
+    s->changed.notify_all();
+    for (std::thread &builder : s->builders)
+        builder.join();
+    s->builders.clear();
+    save_states(d, true);
+    for (const auto &one : s->later)
+        if (one->stage == ZrGpuStates::kBuilt && one->handle)
+            wgpuRenderPipelineRelease(one->handle);
+    delete s;
+    d->states = nullptr;
+}
+
+/* A state compiled by the builder, or being compiled by it, for a draw. Null: the draw compiles it, and the builder does
+ * not any more. */
+static WGPURenderPipeline take_built(ZrGpuStates *s, uint64_t key) {
+    std::unique_lock<std::mutex> lock(s->mutex);
+    const auto at = s->by_key.find(key);
+    if (at == s->by_key.end())
+        return nullptr;
+    ZrGpuStates::Later &one = *at->second;
+    s->changed.wait(lock, [&] { return one.stage != ZrGpuStates::kBeingBuilt; });
+    WGPURenderPipeline handle = one.stage == ZrGpuStates::kBuilt ? one.handle : nullptr;
+    one.handle = nullptr;
+    one.stage = ZrGpuStates::kTaken;
+    return handle;
+}
+
+/* Compiles a pipeline that waits for its first draw: for that draw, and for the tests of what the device can do, which
+ * ask for the compiled one. */
+static void compile_waiting(ZrGpuDevice *d, ZrGpuPipeline *p) {
+    if (!d->states || !p || !p->waiting)
+        return;
+    const auto at = d->handles.find(p->key);
+    if (at != d->handles.end()) {
+        p->pipeline = at->second;
+    } else {
+        p->pipeline = take_built(d->states, p->key);
+        if (!p->pipeline)
+            p->pipeline =
+                build_render_pipeline_handle(d->device, *static_cast<const PreparedDrawPipeline *>(p->waiting.get()));
+        d->handles[p->key] = p->pipeline;
+    }
+    p->waiting.reset();
+}
+
+/* Before a draw is recorded with a pipeline: compiles one that waits, and notes the state. */
+static void pipeline_ready(ZrGpuDevice *d, ZrGpuPipeline *p) {
+    ZrGpuStates *s = d->states;
+    if (!s || !p || p->noted)
+        return;
+    compile_waiting(d, p);
+    if (!s->playing)
+        return;
+    p->noted = true;
+    const auto now = std::chrono::steady_clock::now();
+    std::lock_guard<std::mutex> lock(s->mutex);
+    s->store.note(p->key, static_cast<unsigned>(std::chrono::duration_cast<std::chrono::seconds>(now - s->begun).count()));
+}
+
 static ZrGpuPipelineDesc normalize_pipeline_desc(const ZrGpuDevice *d, const ZrGpuPipelineDesc &desc) {
     ZrGpuPipelineDesc keyed = desc;
     if (keyed.depth_only) {
@@ -2159,6 +2402,7 @@ ZrGpuPipeline *create_pipeline(ZrGpuDevice *d, const ZrGpuPipelineDesc &desc, co
     PreparedDrawPipeline prep;
     prepare_draw_pipeline(d, desc, above, part, discards, plain, prep, p, filtered);
 
+    p->key = prep.key;
     const bool new_program = std::find(d->programs.begin(), d->programs.end(), prep.program) == d->programs.end();
     if (new_program)
         d->programs.push_back(prep.program);
@@ -2186,6 +2430,8 @@ ZrGpuPipeline *create_pipeline(ZrGpuDevice *d, const ZrGpuPipelineDesc &desc, co
         if (pipeline)
             d->handles[prep.key] = pipeline;
         built_handle = true;
+    } else if (d->states && d->states->playing) {
+        p->waiting = std::make_shared<PreparedDrawPipeline>(prep);
     } else {
         const bool told = zlog_enabled(log_channel(), ZLOG_DEBUG);
         const auto start = told ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point();
@@ -4351,6 +4597,7 @@ static void open_trials(ZrGpuDevice *d, std::string words) {
     }
     for (char &c : words)
         c = c == '\n' || c == '\r' ? ' ' : c;
+    d->driver_words = words;
     zlog_write(log_channel(), ZLOG_INFO, "driver: %s: %s", name.c_str(),
                words.empty() ? "it says nothing" : words.c_str());
     if (const char *env = std::getenv("ZOHAR_GPU_TRIALS"); env && env[0] == '0')
@@ -4621,6 +4868,8 @@ static ZrGpuDevice *create_device(const ZpNativeHandle *native_window, int width
         for (TimingSlot &slot : d->timing_slots)
             slot.buffer = make_buffer(d, kTimingQueries * 8ull, WGPUBufferUsage_MapRead | WGPUBufferUsage_CopyDst);
     }
+    if (timers)
+        open_states(d);
     d->surface_width = width;
     d->surface_height = height;
     configure_surface(d);
@@ -4656,6 +4905,7 @@ void zr_gpu_destroy(ZrGpuDevice *d) {
         return;
     ztrial_close(d->trials);
     d->trials = nullptr;
+    close_states(d);
     if (d->device) {
         for (const Cmd &cmd : d->commands) {
             if (cmd.group)
@@ -4911,6 +5161,8 @@ void zr_gpu_get_info(ZrGpuDevice *d, ZrGpuInfo *out) {
 }
 
 void zr_gpu_keep_programs(void) {
+    if (ZrGpuDevice *d = g_states_device.load())
+        save_states(d, true);
 #ifdef __ANDROID__
     zr_vk_cache::save_now();
 #endif
@@ -4956,6 +5208,7 @@ bool zr_gpu_set_window(ZrGpuDevice *d, const ZpNativeHandle *native_window, int 
 #ifdef __ANDROID__
         zr_vk_cache::save_soon(true); /* the system may end the program from now on */
 #endif
+        save_states(d, true);
     }
     if (!native_window || native_window->kind == ZP_NATIVE_NONE)
         return true;
@@ -5569,6 +5822,20 @@ bool zr_gpu_second_layers_supported(ZrGpuDevice *d) {
                    "second strips are drawn as draws of their own: ZOHAR_GPU_SECOND_LAYERS=0");
         return false;
     }
+    /* The test compiles programs for six seconds on a GE8300, at every start, and no rule fits there. The other Rogue
+     * chips are not asked either: draws of their own are right everywhere. ZOHAR_GPU_SECOND_LAYERS=1 asks. */
+    if (power_vr_rogue(d) && !std::getenv("ZOHAR_GPU_SECOND_LAYERS")) {
+        zlog_write(log_channel(), ZLOG_INFO, "second strips are drawn as draws of their own on this chip");
+        return false;
+    }
+    if (int known = 0; d->states && d->states->store.answer("second layers", &known)) {
+        d->second_support = known >= 0 ? 1 : -1;
+        d->level_rule = known >= 0 ? known / 2 : 0;
+        d->second_exact = known >= 0 && known % 2 == 1;
+        zlog_write(log_channel(), ZLOG_INFO, "second strips are drawn %s, as an earlier start found",
+                   known >= 0 ? "in the draw of their first strip" : "as draws of their own");
+        return known >= 0;
+    }
     /* Bands of opaque quads with a color per corner, each with an additive second strip at another
      * factor, drawn as two draws and as one draw with a second layer under each rule. */
     const int width = 64, height = 32;
@@ -5723,6 +5990,8 @@ bool zr_gpu_second_layers_supported(ZrGpuDevice *d) {
     d->level_rule = passed ? rule : 0;
     d->second_support = passed ? 1 : -1;
     d->second_exact = passed && exact;
+    if (d->states && !force)
+        d->states->store.set_answer("second layers", passed ? rule * 2 + (exact ? 1 : 0) : -1);
     if (passed)
         zlog_write(log_channel(), ZLOG_INFO,
                    "second strips are drawn in the draw of their first strip (whole levels by rule %d%s)", rule,
@@ -5774,6 +6043,8 @@ int zr_gpu_warm_draw_programs(ZrGpuDevice *d, const ZrGpuWarmDesc *desc, bool (*
     for (int k = 0; have_post_set && k < set_count; k++)
         if (sets[k] == post_set)
             have_post_set = false;
+    if (d->states && d->states->playing)
+        return 0; /* every draw compiles what it needs from now on, and the builders have the rest */
     const size_t programs_before = d->programs.size(), handles_before = d->handles.size();
     /* stopped: the callback said to stop; cut: that left a state unbuilt. */
     bool stopped = false, cut = false;
@@ -6509,8 +6780,116 @@ int zr_gpu_warm_draw_programs(ZrGpuDevice *d, const ZrGpuWarmDesc *desc, bool (*
             PreparedDrawPipeline prep;
             WGPURenderPipeline handle = nullptr;
         };
+        /* Every pipeline that a state of the list needs, given to queue_spec. */
+        const auto expand = [d](const WarmEntry &entry, const auto &queue_spec) {
+            const ZrGpuPipelineDesc keyed = normalize_pipeline_desc(d, entry.state);
+            queue_spec(keyed, nullptr, 0, true);
+            if (!keyed.depth_only && keyed.view == ZR_GPU_VIEW_NONE)
+                queue_spec(keyed, nullptr, 0, false);
+            if (plain_state(keyed)) {
+                queue_spec(keyed, nullptr, 0, false, kPlain);
+                if (tested_ahead(keyed))
+                    queue_spec(keyed, nullptr, 0, true, kPlain);
+                if (flat_ahead(keyed))
+                    queue_spec(keyed, nullptr, 0, false, kFlat);
+            }
+            if (entry.extras_above && !keyed.depth_only) {
+                const AbovePlan plan = above_plan(keyed);
+                for (int k = 0; k < plan.count; k++) {
+                    const ZrGpuPipelineDesc adesc = above_part_desc(keyed, plan, k);
+                    queue_spec(adesc, &plan.draws[k], k + 1, true);
+                }
+                if (keyed.color_format != 0 && keyed.blend_enable && (keyed.color_mask & ZR_COLOR_MASK_RGB) != 0) {
+                    WGPUBlendState bs = {};
+                    map_blend(keyed, &bs);
+                    if (bs.color.operation == WGPUBlendOperation_ReverseSubtract ||
+                        bs.color.operation == WGPUBlendOperation_Subtract) {
+                        const ZrGpuPipelineDesc zdesc = zero_clamp_desc(keyed);
+                        const AboveDraw clamp_op = zero_clamp_above_op();
+                        queue_spec(zdesc, &clamp_op, 3, true);
+                        if (keyed.view == ZR_GPU_VIEW_NONE)
+                            queue_spec(zdesc, &clamp_op, 3, false);
+                    }
+                }
+            }
+        };
+        /* Where the driver keeps nothing: what earlier sessions drew with at once is compiled now, and the rest while the
+         * game runs (ZrGpuStates). When none of the known ones is asked for, everything is compiled now, as for other
+         * drivers. */
+        bool by_store = false;
+        if (d->states) {
+            std::vector<std::pair<unsigned, JobSpec>> all; /* the second it was first used in, and the state */
+            std::unordered_set<uint64_t> queued;
+            const auto queue_all = [&](const ZrGpuPipelineDesc &jdesc, const AboveDraw *above, int part, bool discards,
+                                       int plain = kWhole) {
+                JobSpec spec;
+                spec.desc = jdesc;
+                if (above) {
+                    spec.above = *above;
+                    spec.has_above = true;
+                }
+                spec.part = part;
+                spec.discards = discards;
+                spec.plain = plain;
+                spec.key = pipeline_handle_key(jdesc, part, !jdesc.depth_only && (discards || jdesc.view != ZR_GPU_VIEW_NONE),
+                                               plain);
+                if (d->handles.count(spec.key) || !queued.insert(spec.key).second)
+                    return;
+                unsigned second = UINT_MAX;
+                state_known(d->states, spec.key, &second);
+                all.emplace_back(second, spec);
+            };
+            for (const WarmEntry &entry : entries)
+                expand(entry, queue_all);
+            std::stable_sort(all.begin(), all.end(), [](const auto &a, const auto &b) { return a.first < b.first; });
+            size_t soon = 0;
+            while (soon < all.size() && soon < ZrGpuStates::kMostSoon && all[soon].first <= ZrGpuStates::kSoon)
+                soon++;
+            by_store = soon > 0;
+            const auto prepare_spec = [&](const JobSpec &spec, PreparedDrawPipeline &prep) {
+                prepare_draw_pipeline(d, spec.desc, spec.has_above ? &spec.above : nullptr, spec.part, spec.discards, spec.plain,
+                                      prep, nullptr);
+            };
+            std::fenv_t mode;
+            std::fegetenv(&mode);
+            for (size_t from = 0; by_store && from < soon && !stopped;) {
+                const size_t count = std::min<size_t>(soon - from, static_cast<size_t>(warm_threads) * 2u);
+                std::vector<ParallelJob> jobs(count);
+                for (size_t k = 0; k < count; k++)
+                    prepare_spec(all[from + k].second, jobs[k].prep);
+                std::atomic<size_t> next_job{0};
+                std::vector<std::thread> workers;
+                for (unsigned w = 0; w < std::min<size_t>(warm_threads, count); w++)
+                    workers.emplace_back([&] {
+                        std::fesetenv(&mode);
+                        for (size_t k; (k = next_job.fetch_add(1, std::memory_order_relaxed)) < jobs.size();)
+                            jobs[k].handle = build_render_pipeline_handle(d->device, jobs[k].prep);
+                    });
+                for (std::thread &w : workers)
+                    w.join();
+                for (ParallelJob &job : jobs)
+                    if (job.handle)
+                        d->handles[job.prep.key] = job.handle;
+                used_threads = warm_threads;
+                from += count;
+                go_on();
+            }
+            if (by_store) {
+                for (size_t k = soon; k < all.size(); k++) {
+                    auto later = std::make_unique<ZrGpuStates::Later>();
+                    prepare_spec(all[k].second, later->prep);
+                    d->states->by_key.emplace(later->prep.key, later.get());
+                    d->states->later.push_back(std::move(later));
+                }
+                zlog_write(log_channel(), ZLOG_INFO,
+                           "states: %zu that earlier sessions needed at once compiled in %.0f ms, %zu others follow while the "
+                           "game runs",
+                           soon, std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count(),
+                           all.size() - soon);
+            }
+        }
         const size_t wave_job_target = between ? static_cast<size_t>(warm_threads) * 2u : SIZE_MAX;
-        size_t entry_idx = 0;
+        size_t entry_idx = by_store ? entries.size() : 0;
         while (entry_idx < entries.size()) {
             if (stopped) {
                 cut = true;
@@ -6538,39 +6917,8 @@ int zr_gpu_warm_draw_programs(ZrGpuDevice *d, const ZrGpuWarmDesc *desc, bool (*
                 spec.key = key;
                 specs.push_back(spec);
             };
-            while (entry_idx < entries.size() && (specs.size() < wave_job_target || entry_idx == wave_start)) {
-                const WarmEntry &entry = entries[entry_idx++];
-                const ZrGpuPipelineDesc keyed = normalize_pipeline_desc(d, entry.state);
-                queue_spec(keyed, nullptr, 0, true);
-                if (!keyed.depth_only && keyed.view == ZR_GPU_VIEW_NONE)
-                    queue_spec(keyed, nullptr, 0, false);
-                if (plain_state(keyed)) {
-                    queue_spec(keyed, nullptr, 0, false, kPlain);
-                    if (tested_ahead(keyed))
-                        queue_spec(keyed, nullptr, 0, true, kPlain);
-                    if (flat_ahead(keyed))
-                        queue_spec(keyed, nullptr, 0, false, kFlat);
-                }
-                if (entry.extras_above && !keyed.depth_only) {
-                    const AbovePlan plan = above_plan(keyed);
-                    for (int k = 0; k < plan.count; k++) {
-                        const ZrGpuPipelineDesc adesc = above_part_desc(keyed, plan, k);
-                        queue_spec(adesc, &plan.draws[k], k + 1, true);
-                    }
-                    if (keyed.color_format != 0 && keyed.blend_enable && (keyed.color_mask & ZR_COLOR_MASK_RGB) != 0) {
-                        WGPUBlendState bs = {};
-                        map_blend(keyed, &bs);
-                        if (bs.color.operation == WGPUBlendOperation_ReverseSubtract ||
-                            bs.color.operation == WGPUBlendOperation_Subtract) {
-                            const ZrGpuPipelineDesc zdesc = zero_clamp_desc(keyed);
-                            const AboveDraw clamp_op = zero_clamp_above_op();
-                            queue_spec(zdesc, &clamp_op, 3, true);
-                            if (keyed.view == ZR_GPU_VIEW_NONE)
-                                queue_spec(zdesc, &clamp_op, 3, false);
-                        }
-                    }
-                }
-            }
+            while (entry_idx < entries.size() && (specs.size() < wave_job_target || entry_idx == wave_start))
+                expand(entries[entry_idx++], queue_spec);
             const size_t wave_end = entry_idx;
             if (specs.size() < 2) {
                 for (size_t i = wave_start; i < wave_end; i++) {
@@ -6742,6 +7090,17 @@ int zr_gpu_warm_draw_programs(ZrGpuDevice *d, const ZrGpuWarmDesc *desc, bool (*
                 }
             }
         }
+    }
+    if (d->states && !d->states->playing) {
+        ZrGpuStates *s = d->states;
+        s->playing = true;
+        s->begun = s->looked = std::chrono::steady_clock::now();
+        std::fenv_t mode;
+        std::fegetenv(&mode);
+        const unsigned builders = s->later.empty() ? 1u : std::clamp(std::thread::hardware_concurrency(), 2u, 4u) - 1u;
+        for (unsigned k = 0; k < builders; k++)
+            s->builders.emplace_back(states_build, d, s, mode, k == 0);
+        save_states(d, false); /* the answers of the tests */
     }
     const int built = static_cast<int>(d->programs.size() - programs_before);
     if (built > 0 || failed > 0 || cut) {
@@ -6919,6 +7278,11 @@ bool zr_gpu_outputs_supported(ZrGpuDevice *d, int outputs) {
         if (env[0] == '0')
             return false;
     }
+    const std::string question = "outputs " + std::to_string(outputs);
+    if (int known = 0; d->states && d->states->store.answer(question, &known) && known > 0) {
+        d->output_support[outputs] = 1;
+        return true;
+    }
     /* A texture of each format, and the pipelines that write the motion, that write zeros and
      * that write nothing to the outputs. */
     ZrGpuPipelineDesc descs[3] = {};
@@ -6939,8 +7303,11 @@ bool zr_gpu_outputs_supported(ZrGpuDevice *d, int outputs) {
         made = made && t;
         zr_gpu_texture_destroy(d, t);
     }
-    for (const ZrGpuPipelineDesc &desc : descs)
-        made = zr_gpu_pipeline_get(d, &desc)->pipeline && made;
+    for (const ZrGpuPipelineDesc &desc : descs) {
+        ZrGpuPipeline *p = zr_gpu_pipeline_get(d, &desc);
+        compile_waiting(d, p);
+        made = p->pipeline && made;
+    }
     made = scope_passed(d) && made;
     if (!made) {
         /* The pipelines are not found again by their keys. */
@@ -6960,6 +7327,8 @@ bool zr_gpu_outputs_supported(ZrGpuDevice *d, int outputs) {
         zlog_write(log_channel(), ZLOG_WARN, "the extra outputs (set %d) cannot be drawn on this device", outputs);
         return false;
     }
+    if (d->states)
+        d->states->store.set_answer(question, 1);
     d->output_support[outputs] = 1;
     return true;
 }
@@ -7034,7 +7403,9 @@ bool zr_gpu_lighting_supported(ZrGpuDevice *d) {
     desc.depth_write = 1;
     desc.lighting = 1;
     wgpuDevicePushErrorScope(d->device, WGPUErrorFilter_Validation);
-    const bool made = zr_gpu_pipeline_get(d, &desc)->pipeline != nullptr;
+    ZrGpuPipeline *lit = zr_gpu_pipeline_get(d, &desc);
+    compile_waiting(d, lit);
+    const bool made = lit->pipeline != nullptr;
     const bool valid = scope_passed(d);
     step_over(d, "lighting", version, valid && made);
     if (!valid || !made) {
@@ -7067,6 +7438,7 @@ namespace {
 /* Adds a draw, or extends the one before it when it continues it with the same state. */
 void push_draw(ZrGpuDevice *d, const Cmd &cmd) {
     d->stats.draws_recorded++;
+    pipeline_ready(d, cmd.pipeline);
     if (!d->commands.empty()) {
         Cmd &last = d->commands.back();
         if (last.type == CmdType::Draw && last.indexed == cmd.indexed && last.first + last.count == cmd.first &&
@@ -8728,6 +9100,13 @@ void zr_gpu_submit_scene(ZrGpuDevice *d) {
 }
 
 int zr_gpu_present(ZrGpuDevice *d, ZrGpuTexture *game_target, const ZrGpuPresentDesc *desc) {
+    if (d->states && d->states->playing) {
+        const auto now = std::chrono::steady_clock::now();
+        if (now - d->states->looked >= std::chrono::seconds(10)) {
+            d->states->looked = now;
+            save_states(d, false);
+        }
+    }
     end_open_pass(d);
     if (!d->surface || !d->surface_configured) {
         zr_gpu_flush(d);

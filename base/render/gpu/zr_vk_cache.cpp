@@ -541,6 +541,12 @@ void zr_vk_cache::use(const char *name) {
     g_name = name;
 }
 
+bool zr_vk_cache::keeps_nothing() {
+    std::lock_guard<std::mutex> lock(g_mutex);
+    const Cache *c = g_cache.load();
+    return c && c->path.empty();
+}
+
 void zr_vk_cache::save_soon(bool good) {
     std::lock_guard<std::mutex> lock(g_mutex);
     Cache *c = g_cache.load();

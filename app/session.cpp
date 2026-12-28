@@ -2065,7 +2065,7 @@ int app_run_session(const AppArgs &args) {
             Session *session = nullptr;
             bool show = false;
             std::string title;
-            uint64_t last_present_ns = 0;
+            uint64_t begun_ns = zp_time_ns(), last_present_ns = 0;
             int width = 0, height = 0;
             bool shown_any = false;
         } ui;
@@ -2089,6 +2089,9 @@ int app_run_session(const AppArgs &args) {
                 if (!u->show || total <= 0)
                     return true;
                 const uint64_t now = zp_time_ns();
+                /* A start that is over soon tells nothing. */
+                if (now - u->begun_ns < 2200000000ull)
+                    return true;
                 const bool edge = done == 0 || done >= total;
                 if (!edge && u->last_present_ns != 0 && now - u->last_present_ns < 50000000ull)
                     return true;

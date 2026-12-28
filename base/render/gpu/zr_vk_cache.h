@@ -29,6 +29,9 @@ void save_soon(bool good);
  * may end it. */
 void save_now(bool good = true);
 
+/* Whether the device that was made last has a cache without a file: everything is compiled at every start. */
+bool keeps_nothing();
+
 } // namespace zr_vk_cache
 
 #endif
