@@ -274,8 +274,13 @@ void RC_CCONV game_loaded(int result, const char *, rc_client_t *client, void *)
     g_run->m->rc_client_get_user_game_summary(client, &summary);
     zlog_write(g_run->log, ZLOG_INFO, "%u of %u unlocked, %u the port cannot check",
                summary.num_unlocked_achievements, summary.num_core_achievements, summary.num_unsupported_achievements);
-    tell(ui_format("achievements.loaded", {std::to_string(summary.num_unlocked_achievements),
-                                           std::to_string(summary.num_core_achievements)}));
+    std::string text = ui_format("achievements.loaded", {std::to_string(summary.num_unlocked_achievements),
+                                                         std::to_string(summary.num_core_achievements)});
+    /* The set asks for a place of the console's memory that the port does not have: such an achievement can never
+     * unlock here, and the player hears of it before trying. The log names each with the place. */
+    if (summary.num_unsupported_achievements > 0)
+        text += ". " + ui_format("achievements.unsupported", {std::to_string(summary.num_unsupported_achievements)});
+    tell(text);
 }
 
 void RC_CCONV signed_in(int result, const char *, rc_client_t *client, void *) {

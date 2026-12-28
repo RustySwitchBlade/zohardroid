@@ -6461,10 +6461,11 @@ static const X1TextCell x1_text_cells[] = {
 X1_TEXT_CELLS(x1_text_cells)
 
 /* For the achievements (port/x1_achievements.c): the battle's state that lay at fixed addresses, the
- * cursor's two counts, the command of the status effect and the camera script's argument. */
+ * cursor's two counts, the command of the status effect with its damage and the camera script's argument. */
 const void *x1_achBattleCursor(void) {
     return &scenarioPtr.count;
 }
+_Static_assert(offsetof(StatUnit, hpBonus) == offsetof(StatUnit, cmd) + 4, "the command and the damage lie together");
 const void *x1_achStatCommand(void) {
     return &statUnit.cmd;
 }

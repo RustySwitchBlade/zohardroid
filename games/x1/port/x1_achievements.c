@@ -253,7 +253,7 @@ static const Mapped kMapped[] = {
     {0x00AFFD08, 1, drill_success, 0},
     {0x00C008D0, 4, intermission, 0},
     {0x00A57B58, 8, battle_cursor, 1},    /* scenarioPtr: count, index (ov01) */
-    {0x00A57B74, 4, stat_command, 1},     /* statUnit.cmd (ov01) */
+    {0x00A57B74, 8, stat_command, 1},     /* statUnit: cmd, hpBonus, the kind of the action and its damage (ov01) */
     {0x00A57B84, 4, camera_param, 1},     /* camEv.param (ov01) */
     {0x00A59A10, 0x1D0, think_contexts, 1}, /* ov01 */
     {0x00A5A2E4, 4, event_timer, 1},      /* ov01 */

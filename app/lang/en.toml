@@ -3715,6 +3715,7 @@
 "launcher.achievements.offline" = "RetroAchievements cannot be reached. Check the connection."
 "launcher.achievements.refused" = "RetroAchievements refused the sign-in."
 "achievements.loaded" = "{1} of {2} unlocked"
+"achievements.unsupported" = "Can't be checked in this version: {1}"
 "achievements.unlocked" = "{1} ({2} points)"
 "achievements.mastered" = "Every achievement of the game is unlocked"
 "achievements.offline" = "No internet connection: RetroAchievements cannot be reached."

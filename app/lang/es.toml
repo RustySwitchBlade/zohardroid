@@ -3713,6 +3713,7 @@
 "launcher.achievements.offline" = "No se puede conectar con RetroAchievements. Revisa la conexión."
 "launcher.achievements.refused" = "RetroAchievements rechazó el inicio de sesión."
 "achievements.loaded" = "{1} de {2} desbloqueados"
+"achievements.unsupported" = "No se pueden comprobar en esta versión: {1}"
 "achievements.unlocked" = "{1} ({2} puntos)"
 "achievements.mastered" = "Todos los logros del juego están desbloqueados"
 "achievements.offline" = "Sin conexión a internet: no se puede conectar con RetroAchievements."
