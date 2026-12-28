@@ -343,7 +343,7 @@ static void states_check(int preference, const std::string &folder) {
     if (!usual)
         return;
     const bool second = zr_gpu_second_layers_supported(usual), lit = zr_gpu_lighting_supported(usual);
-    const bool outputs = zr_gpu_outputs_supported(usual, set);
+    const bool outputs = zr_gpu_outputs_supported(usual, set), shadows = zr_gpu_shadows_supported(usual);
     const std::vector<uint8_t> picture = session_frame(usual, outputs ? set : 0, lit, second);
     ZrGpuWarmDesc desc = {};
     desc.dither = 1;
@@ -359,13 +359,21 @@ static void states_check(int preference, const std::string &folder) {
         desc.second = second ? 1 : 0;
         const int built = zr_gpu_warm_draw_programs(d, &desc, nullptr, nullptr);
         /* From the second start on, the file says what is needed at once, and the rest is not waited for. */
-        if (start > 0)
+        int done = 0, waited = 0;
+        if (start > 0) {
             ZTEST_CHECK_EQ(built, 0);
+            ZTEST_CHECK(zr_gpu_warm_states(d, &done, &waited) && waited > 0 && done == waited);
+        }
         ZTEST_CHECK_EQ(zr_gpu_warm_draw_programs(d, &desc, nullptr, nullptr), 0);
         if (start < 2) {
             /* Not asked before the start: a setting changed over the game. */
             ZTEST_CHECK_EQ(zr_gpu_outputs_supported(d, set), outputs);
             ZTEST_CHECK_EQ(zr_gpu_lighting_supported(d), lit);
+            ZTEST_CHECK_EQ(zr_gpu_shadows_supported(d), shadows);
+            ZrGpuPipelineDesc late = base_desc();
+            late.blend_enable = 1;
+            late.blend_a = ZR_SEL_CD;
+            ZTEST_CHECK(zr_gpu_pipeline_valid(zr_gpu_pipeline_get(d, &late)));
             plain_draws(d);
             ZTEST_CHECK(session_frame(d, outputs ? set : 0, lit, second) == picture);
             ZTEST_CHECK_EQ(zr_gpu_warm_draw_programs(d, &desc, nullptr, nullptr), 0);

@@ -810,6 +810,9 @@ int zr_gpu_warm_draw_program_count(ZrGpuDevice *d, const ZrGpuWarmDesc *desc);
  * and Metal runs finish in tens of milliseconds (docs/base/render-device.md has the details).
  * ZOHAR_GPU_WARM=0 in the environment disables warm-up, ZOHAR_GPU_WARM=1 forces it on. */
 bool zr_gpu_warm_up_pays(ZrGpuDevice *d);
+/* A warm-up that waits only for the states that earlier starts needed at once (docs/base/render-device.md): how many of
+ * them are compiled, and of how many. false: the warm-up compiles all programs, which zr_gpu_program_count counts. */
+bool zr_gpu_warm_states(const ZrGpuDevice *d, int *done, int *total);
 
 /* Adds vertices to the frame's stream and returns the index of the first one. The vertices
  * are copied before the call returns. */
@@ -904,7 +907,8 @@ bool zr_gpu_polygon_lines(ZrGpuDevice *d);
  * (nothing is recorded then). */
 enum { ZR_GPU_RESOLVE_DEPTH = 0, ZR_GPU_RESOLVE_HEAT = 1 };
 bool zr_gpu_resolve(ZrGpuDevice *d, ZrGpuTexture *dest, ZrGpuTexture *source, int kind, const float params[8]);
-/* False for a pipeline of the debug views that the device could not build: its draws are skipped. */
+/* False for a pipeline of the debug views that the device could not build: its draws are skipped. One that is compiled at
+ * its first draw is valid. */
 bool zr_gpu_pipeline_valid(const ZrGpuPipeline *p);
 
 /* Image passes: a program of its own drawn over the whole of a target, a full-screen triangle whose

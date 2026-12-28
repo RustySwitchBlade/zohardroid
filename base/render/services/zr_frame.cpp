@@ -6209,6 +6209,7 @@ struct WarmBetween {
     int draw_before = 0;
     int image_before = 0;
     int total = 0;
+    int image_total = 0;
     std::fenv_t caller = {};
     bool stopped = false;
 };
@@ -6222,8 +6223,12 @@ bool warm_between(void *user) {
     std::fesetenv(&call->caller);
     bool go_on = true;
     if (call->progress) {
-        const int done = (zr_gpu_program_count(call->gpu) - call->draw_before) +
-                         (zr_gpu_image_program_count(call->gpu) - call->image_before);
+        int done = zr_gpu_program_count(call->gpu) - call->draw_before;
+        if (int states = 0, waited = 0; zr_gpu_warm_states(call->gpu, &states, &waited)) {
+            done = states;
+            call->total = waited + call->image_total;
+        }
+        done += zr_gpu_image_program_count(call->gpu) - call->image_before;
         if (done > call->total)
             call->total = done;
         go_on = call->progress(done, call->total, call->user);
@@ -6369,6 +6374,7 @@ int warm_context_programs(ZrContext *c, bool reflections, bool glow, bool (*betw
     call.draw_before = zr_gpu_program_count(c->gpu);
     call.image_before = zr_gpu_image_program_count(c->gpu);
     call.total = std::max(1, draw_expected + image_expected);
+    call.image_total = image_expected;
     std::fegetenv(&call.caller);
     zrt_float_mode_enter();
     bool (*step_cb)(void *) = (between || progress) ? warm_between : nullptr;

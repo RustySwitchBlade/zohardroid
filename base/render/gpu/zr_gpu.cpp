@@ -1812,6 +1812,7 @@ struct ZrGpuStates {
     std::string to_write;
     bool stop = false;
     int built = 0, being_built = 0;
+    int soon_done = 0, soon_total = 0; /* those that the start waits for */
 };
 
 namespace {
@@ -1931,7 +1932,7 @@ static void save_states(ZrGpuDevice *d, bool now) {
         if (!s->store.dirty() && !(now && !s->to_write.empty()))
             return;
         s->to_write = s->store.text();
-        if (now || s->builders.empty()) {
+        if (now || s->builders.empty() || s->stop) {
             ZrStateStore::write(s->store.path(), s->to_write);
             s->to_write.clear();
             return;
@@ -5161,8 +5162,17 @@ void zr_gpu_get_info(ZrGpuDevice *d, ZrGpuInfo *out) {
 }
 
 void zr_gpu_keep_programs(void) {
-    if (ZrGpuDevice *d = g_states_device.load())
+    if (ZrGpuDevice *d = g_states_device.load()) {
+        /* The program ends without taking the device apart: no thread is to be in the driver then. */
+        ZrGpuStates *s = d->states;
+        {
+            std::unique_lock<std::mutex> lock(s->mutex);
+            s->stop = true;
+            s->changed.notify_all();
+            s->changed.wait_for(lock, std::chrono::seconds(3), [s] { return s->being_built == 0; });
+        }
         save_states(d, true);
+    }
 #ifdef __ANDROID__
     zr_vk_cache::save_now();
 #endif
@@ -6846,6 +6856,7 @@ int zr_gpu_warm_draw_programs(ZrGpuDevice *d, const ZrGpuWarmDesc *desc, bool (*
             while (soon < all.size() && soon < ZrGpuStates::kMostSoon && all[soon].first <= ZrGpuStates::kSoon)
                 soon++;
             by_store = soon > 0;
+            d->states->soon_total = static_cast<int>(soon);
             const auto prepare_spec = [&](const JobSpec &spec, PreparedDrawPipeline &prep) {
                 prepare_draw_pipeline(d, spec.desc, spec.has_above ? &spec.above : nullptr, spec.part, spec.discards, spec.plain,
                                       prep, nullptr);
@@ -6872,6 +6883,7 @@ int zr_gpu_warm_draw_programs(ZrGpuDevice *d, const ZrGpuWarmDesc *desc, bool (*
                         d->handles[job.prep.key] = job.handle;
                 used_threads = warm_threads;
                 from += count;
+                d->states->soon_done = static_cast<int>(from);
                 go_on();
             }
             if (by_store) {
@@ -7160,6 +7172,14 @@ int zr_gpu_warm_draw_program_count(ZrGpuDevice *d, const ZrGpuWarmDesc *desc) {
         states += 1;
     /* Every colour draw state warms 2 programs (with and without discards), plus 1 depth-only. */
     return states * 2 + 1;
+}
+
+bool zr_gpu_warm_states(const ZrGpuDevice *d, int *done, int *total) {
+    if (!d || !d->states || d->states->soon_total == 0)
+        return false;
+    *done = d->states->soon_done;
+    *total = d->states->soon_total;
+    return true;
 }
 
 bool zr_gpu_warm_up_pays(ZrGpuDevice *d) {
@@ -8817,7 +8837,7 @@ bool zr_gpu_image_compute_dispatch(ZrGpuDevice *d, ZrGpuImageCompute *p, ZrGpuTe
 }
 
 bool zr_gpu_pipeline_valid(const ZrGpuPipeline *p) {
-    return p && p->pipeline;
+    return p && (p->pipeline || p->waiting);
 }
 
 void zr_gpu_flush(ZrGpuDevice *d) {
