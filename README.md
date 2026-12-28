@@ -16,7 +16,7 @@
 | --- | --- |
 | **Episode I** | Playable on a Pixel 8 Pro: converting the disc, the title screen, loading a save, walking in the first scene, and half an hour of battles and changing places without a break have been tested. Playing the whole story has not. |
 | **Episodes II and III** | Never tried on Android yet. |
-| **Phones** | Tested on a Pixel 8 Pro. On a Samsung Galaxy Note 20 5G, Episode I [crashed at the start](https://github.com/RustySwitchBlade/zohardroid/issues/2) in 0.4.3-android10 with some lighting settings. With those switched off, a player got it running. This version should no longer crash there, but nobody has tried it on that phone yet. On an Umidigi A3S with 2 GB of memory the game starts, but a field scene and a battle ran at only 6 to 9 pictures a second, which is too slow to play. Other phones, handhelds and real gamepads haven't been tried, so reports are welcome. |
+| **Phones** | Tested on a Pixel 8 Pro. On a Samsung Galaxy Note 20 5G, Episode I [crashed at the start](https://github.com/RustySwitchBlade/zohardroid/issues/2) in 0.4.3-android10 with some lighting settings. That is fixed since android11: a player runs it there with a custom graphics driver (Turnip) and all graphics settings on, at about 16 pictures a second at 720p. On an Umidigi A3S with 2 GB of memory most places of Episode I that I tried run at about 30 pictures a second, the game's own speed. Other phones, handhelds and real gamepads haven't been tried, so reports are welcome. |
 
 What this fork adds to the original:
 
@@ -24,6 +24,14 @@ What this fork adds to the original:
 - Converting your disc right on the phone, without a computer. Packed discs (`.7z`, `.zip`) work too.
 - *Steady 60 fps*, a setting that is off by default. It runs the game at 60 fps and, at higher resolutions such as 1080p, lowers the resolution when your phone can't keep up.
 - *Report a problem*, which fills in a bug report with your phone's details and lets you read it before anything is sent
+
+New in 0.4.3-android14:
+
+- Leaving the app right after you start it, or while the shaders compile, no longer crashes the game or the app's menu.
+- The touch controls fade out when you haven't touched the screen for a while (10 seconds, or what you choose in **Settings > Controls > Hide when not used**), and right away when you use a controller. A touch brings them back. Tested with imitated controller input only, not with a real controller yet.
+- Much shorter starts on phones with a PowerVR Rogue chip: 2 to 4 seconds on an Umidigi A3S instead of 26 at every start.
+- On such a phone with the same chip and driver as the Umidigi A3S, *Lighting* and *Shadows* no longer close the game: what the driver can't do stays off.
+- The CPU figure on the screen counts the whole processor, not one core.
 
 New in 0.4.3-android13:
 
@@ -84,7 +92,7 @@ Achievements and the version check need the internet. Some phones let you decide
 2. Copy your disc image to the phone, for example into the folder `Download`.
 3. Open the app, press **Play**, then **Select file**, and choose your disc image.
 4. Press **Convert**. This can take 15 minutes or more, so keep the app open and plug the phone in if you can. If it gets interrupted, the next conversion continues where it stopped. You can delete the disc image afterwards.
-5. Press **Play**. The first start takes a minute or more while it compiles the shaders. Later starts are much faster, except on phones with a PowerVR Rogue chip, which compile them at every start.
+5. Press **Play**. The first start takes a minute or more while it compiles the shaders. Later starts are much faster. Phones with a PowerVR Rogue chip compile the shaders while you play instead, so the first seconds can stutter there.
 
 Did you already convert the disc with [Project Zohar](https://github.com/OpokXeno/project-zohar) on a computer? Then you can [copy the result to the phone](android/README.md#game-data) instead.
 
