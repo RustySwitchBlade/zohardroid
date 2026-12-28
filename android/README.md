@@ -157,7 +157,8 @@ The play log can be switched off in the settings (Advanced, Tools, Play log).
 - *Move and resize the buttons*, first in the Controls settings of the launcher and over a game: each control is dragged to its place and made larger or smaller, from 60 to 180 %. The four face buttons are one control. The places are in `config/touch-controls.txt` (`TouchLayout.java`), measured from the nearest edge, so that they fit another screen too.
 - The launcher and the settings show buttons to tap instead of the names of keys, and their lists follow the finger. With a real gamepad they show its buttons.
 - *Confirm and back buttons*, below that in the Controls settings: whether Cross or Circle confirms, for the games and for the menus. The signs the game shows follow.
-- A monitor on the screen in a game session: pictures a second, processor, graphics card and memory. A touch opens or folds it.
+- A monitor on the screen in a game session: pictures a second, processor (of all its cores), graphics card and memory. A touch opens or folds it.
+- The gamepad on the screen fades out when nobody has touched it for a while, and a touch anywhere brings it back (*Settings > Controls > Hide when not used*, `input.touch_fade`, 10 seconds by default).
 - Cheats in the settings (Gameplay, Cheats), off by default: full HP and EP, maximum money, maximum tech, ether and skill points, level 99, and 99 of every item. Not confirmed on a device yet.
 - Since 0.4.2-android8, tried on the emulator (Android 14, graphics on a real card), with a disc image put together from converted data of Episode I. On a Pixel 8 Pro the update from android5, a full-screen movie at its own speed, and battle 2.1 at 60 pictures a second (slowest second 55, at 42 °C) were tried too:
   - Movies, both kinds of Episode I, at their own speed and with sound.

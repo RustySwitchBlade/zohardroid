@@ -1,5 +1,6 @@
 package io.github.projectzohar.android;
 
+import android.animation.ValueAnimator;
 import android.content.Context;
 import android.graphics.Canvas;
 import android.graphics.DashPathEffect;
@@ -32,6 +33,9 @@ import java.util.Map;
  * While the settings are open only the Zohar shows, and a finger anywhere works the settings: a touch
  * is a click, a finger moved up or down turns the list as a wheel does, one moved sideways drags (a
  * slider).
+ *
+ * When no finger was on the screen for a time that the player chooses (setFadeAfter), the controls fade out. They stay
+ * where they are: a touch brings them back, and one that lands on a control works it at once, but for the Zohar.
  *
  * The player moves the parts and makes them larger or smaller on a screen of its own (startEdit), which the
  * launcher's settings and those over a game open. TouchLayout keeps the places.
@@ -82,6 +86,14 @@ public final class TouchControls extends View {
     // A finger on the settings: where it came down, where it was last, and what it has become.
     private static final int FINGER_NONE = 0, FINGER_DOWN = 1, FINGER_SCROLL = 2, FINGER_DRAG = 3;
     private int mFinger = FINGER_NONE;
+
+    // The fading: how long after the last touch (0: never), how much of the controls shows (1: all), and what moves it.
+    private static final int FADE_OUT_MS = 700, FADE_IN_MS = 120;
+    private long mFadeAfterMs;
+    private float mShown = 1f, mFadeTo = 1f;
+    private boolean mFigures; // the game runs: its figures have come
+    private ValueAnimator mFade;
+    private final Runnable mFadeOut = this::fadeOut;
     private float mDownX, mDownY, mLastY;
 
     // The monitor: the last second's figures, and whether it shows all of them or the pictures a second only.
@@ -105,6 +117,47 @@ public final class TouchControls extends View {
             postDelayed(ZoharPadBridge::add, 3000);
     }
 
+    /** The seconds without a touch after which the controls fade out, 0 for never. */
+    public void setFadeAfter(int seconds) {
+        mFadeAfterMs = Math.max(0, seconds) * 1000L;
+        wake();
+    }
+
+    /** Shows the controls and counts anew to when they fade. */
+    private void wake() {
+        removeCallbacks(mFadeOut);
+        fadeTo(1f, FADE_IN_MS);
+        if (mFadeAfterMs > 0 && !mPreview)
+            postDelayed(mFadeOut, mFadeAfterMs);
+    }
+
+    private void fadeOut() {
+        // A finger that rests on a control, the settings and the screen for moving the controls keep them.
+        boolean busy = mMenuOpen || mEditing;
+        for (Control c : mControls)
+            busy |= c.pointer != -1;
+        if (busy)
+            postDelayed(mFadeOut, mFadeAfterMs);
+        else
+            fadeTo(0f, FADE_OUT_MS);
+    }
+
+    private void fadeTo(float shown, int ms) {
+        // A finger that moves asks for it with every picture: begun anew each time it would never get on.
+        if (mFadeTo == shown)
+            return;
+        mFadeTo = shown;
+        if (mFade != null)
+            mFade.cancel();
+        mFade = ValueAnimator.ofFloat(mShown, shown);
+        mFade.setDuration(ms);
+        mFade.addUpdateListener(a -> {
+            mShown = (float) a.getAnimatedValue();
+            invalidate();
+        });
+        mFade.start();
+    }
+
     /** The program's settings over the game are open (true) or closed. */
     public void setMenuOpen(boolean open) {
         if (mMenuOpen == open)
@@ -112,6 +165,7 @@ public final class TouchControls extends View {
         mMenuOpen = open;
         releaseAll();
         mFinger = FINGER_NONE;
+        wake();
         invalidate();
     }
 
@@ -121,7 +175,19 @@ public final class TouchControls extends View {
         mCpu = cpu;
         mGpuMs = gpuMs;
         mMemory = memory;
+        // The start can take longer than the controls stay: they are there again when the game begins.
+        if (!mFigures)
+            wake();
+        mFigures = true;
         invalidate();
+    }
+
+    /** Back in the program the controls are there, wherever they were in their fading. */
+    @Override
+    protected void onWindowVisibilityChanged(int visibility) {
+        super.onWindowVisibilityChanged(visibility);
+        if (visibility == VISIBLE)
+            wake();
     }
 
     private void layoutMonitor() {
@@ -377,6 +443,7 @@ public final class TouchControls extends View {
         if (save && !TouchLayout.save(getContext(), places()))
             android.widget.Toast.makeText(getContext(), R.string.touch_not_saved, android.widget.Toast.LENGTH_LONG).show();
         mEditing = false;
+        wake();
         keepSystemGestures(false);
         mDraft = null;
         mSelected = null;
@@ -828,6 +895,8 @@ public final class TouchControls extends View {
     public boolean onTouchEvent(MotionEvent event) {
         if (mEditing)
             return editTouch(event);
+        final boolean hidden = mShown <= 0f;
+        wake();
         final int action = event.getActionMasked();
         final int index = event.getActionIndex();
         // With the settings open every finger works them, but one that comes down on the Zohar.
@@ -843,6 +912,9 @@ public final class TouchControls extends View {
                     return false;
                 break;
             }
+            // The touch that brings the controls back must not open the settings by chance.
+            if (hidden && c.kind == KIND_MENU)
+                break;
             press(c, event.getPointerId(index), event.getX(index), event.getY(index));
             break;
         }
@@ -1139,7 +1211,7 @@ public final class TouchControls extends View {
             final String[] names = {"FPS", "CPU", "GPU", "RAM"};
             final String[] values = {String.format(java.util.Locale.US, "%.1f", mFps), mCpu + " %",
                     mGpuMs > 0 ? String.format(java.util.Locale.US, "%.1f ms", mGpuMs) : "-", mMemory + " MB"};
-            // Each bar against a full scale: 60 pictures, one core, a 33 ms picture, 2 GB.
+            // Each bar against a full scale: 60 pictures, the whole processor, a 33 ms picture, 2 GB.
             final float[] parts = {mFps / 60f, mCpu / 100f, mGpuMs / 33.3f, mMemory / 2048f};
             final float row = (c.h - u * 2.2f) / 4f;
             for (int i = 0; i < 4; i++) {
@@ -1165,10 +1237,20 @@ public final class TouchControls extends View {
             drawEdit(canvas);
             return;
         }
-        for (Control c : mControls) {
-            if (!mMenuOpen || c.kind == KIND_MENU || c.kind == KIND_MONITOR)
+        // The figures stay: they are there to be read while nobody touches the screen.
+        for (Control c : mControls)
+            if (c.kind == KIND_MONITOR)
                 drawControl(canvas, c);
-        }
+        if (mShown <= 0f)
+            return;
+        final boolean fading = mShown < 1f;
+        if (fading)
+            canvas.saveLayerAlpha(0, 0, getWidth(), getHeight(), Math.round(255 * mShown));
+        for (Control c : mControls)
+            if (c.kind == KIND_MENU || (!mMenuOpen && c.kind != KIND_MONITOR))
+                drawControl(canvas, c);
+        if (fading)
+            canvas.restore();
     }
 
     private void drawControl(Canvas canvas, Control c) {

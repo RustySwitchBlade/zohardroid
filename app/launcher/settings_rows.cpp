@@ -345,6 +345,8 @@ void add_controls(SettingsRows *s, std::vector<SettingsRow> *rows) {
     /* First on a phone: the pad drawn on the screen cannot be bound anew, and this is what players change. */
     rows->push_back(named_row(SETTINGS_ROW_HEAD, "launcher.controls.touch"));
     rows->push_back(named_row(SETTINGS_ROW_LINK, "launcher.controls.touch_edit", SETTINGS_LINK_TOUCH));
+    if (ZcfgOption *option = zcfg_find(s->registry, "input.touch_fade"))
+        rows->push_back(option_row(option));
     rows->push_back(named_row(SETTINGS_ROW_HEAD, "launcher.controls.confirm"));
     for (const char *key : {"input.swap_confirm", "input.launcher_swap_confirm"})
         if (ZcfgOption *option = zcfg_find(s->registry, key))

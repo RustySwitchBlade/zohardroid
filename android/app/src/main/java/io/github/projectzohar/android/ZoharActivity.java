@@ -165,6 +165,15 @@ public class ZoharActivity extends SDLActivity {
         return 0;
     }
 
+    /** Called by the native code: the seconds without a touch after which the gamepad on the screen fades out, 0: never. */
+    public int touchControlsFade(final int seconds) {
+        runOnUiThread(() -> {
+            if (mTouchControls != null)
+                mTouchControls.setFadeAfter(seconds);
+        });
+        return 0;
+    }
+
     /**
      * Called by the native code: the screen on which the player moves and resizes the gamepad on the screen. It
      * lies over the settings that opened it. The launcher has no gamepad of its own and shows one for this only.

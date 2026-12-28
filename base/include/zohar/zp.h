@@ -302,6 +302,9 @@ void zp_report_exit_status(int status);
 /* Tells the gamepad on the screen (Android) that the program's settings over the game are open or closed:
  * while they are open it shows only its way back and lets every touch through. Does nothing elsewhere. */
 void zp_touch_controls_menu(bool open);
+/* The seconds without a touch after which the gamepad on the screen (Android) fades out until the next one, 0 for
+ * never. Does nothing elsewhere. */
+void zp_touch_controls_fade(int seconds);
 /* Opens the screen on which the player moves and resizes the gamepad on the screen, over the program (Android).
  * False where there is none. */
 bool zp_touch_controls_edit(void);
@@ -334,8 +337,9 @@ void zp_open_disc_dialog(ZpWindow *w, const char *title, const char *filter_name
  * program that comes in its place gets its address here, once. False when there is none. */
 bool zp_take_lost_document(char *out, size_t size);
 /* The figures of the last second for the monitor on the screen (Android): pictures shown a second times 10,
- * the processor's share in percent of one core, the graphics card's time for a picture in hundredths of a
- * millisecond (0 when not measured), the program's memory in MiB. Does nothing elsewhere. */
+ * the processor's share in percent of one core (it is shown as a share of all of them), the graphics card's time for
+ * a picture in hundredths of a millisecond (0 when not measured), the program's memory in MiB. Does nothing
+ * elsewhere. */
 void zp_perf_monitor(int fps_tenths, int cpu_percent, int gpu_hundredths_ms, int memory_mib);
 /* The version of the installed package ("0.4.2-android7", Android). False, and an empty text, elsewhere. */
 bool zp_package_version(char *out, size_t size);

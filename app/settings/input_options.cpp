@@ -222,6 +222,15 @@ void file_key(void *user, const char *key) {
 
 } // namespace
 
+#if defined(__ANDROID__)
+/* The seconds without a touch after which the gamepad on the screen fades out (input.touch_fade). */
+static const char *const kTouchFades[] = {"never", "3", "5", "10", "20", "30", "60"};
+static const int kTouchFadeSeconds[] = {0, 3, 5, 10, 20, 30, 60};
+static_assert(sizeof(kTouchFades) / sizeof(kTouchFades[0]) == sizeof(kTouchFadeSeconds) / sizeof(kTouchFadeSeconds[0]),
+              "one name per value");
+static const int kTouchFadeDefault = 3;
+#endif
+
 void input_register_options(ZcfgRegistry *r, const char *settings_path, InputOptions *o,
                             const std::vector<InputGame> &games) {
     o->registry = r;
@@ -235,6 +244,11 @@ void input_register_options(ZcfgRegistry *r, const char *settings_path, InputOpt
     now.description_key = "settings.input.button_symbols";
     o->button_symbols =
         zcfg_register_enum(r, "input.button_symbols", INPUT_SYMBOLS_AUTO, kButtonSymbols, INPUT_SYMBOLS_COUNT, &now);
+#if defined(__ANDROID__)
+    now.description_key = "settings.input.touch_fade";
+    o->touch_fade = zcfg_register_enum(r, "input.touch_fade", kTouchFadeDefault, kTouchFades,
+                                       static_cast<int>(sizeof(kTouchFades) / sizeof(kTouchFades[0])), &now);
+#endif
     now.description_key = "settings.input.swap_confirm";
     o->swap_confirm = zcfg_register_bool(r, "input.swap_confirm", false, &now);
     now.description_key = "settings.input.launcher_swap_confirm";
@@ -674,6 +688,13 @@ void migrate_fast_forward(InputRuntime *rt) {
 
 } // namespace
 
+#if defined(__ANDROID__)
+static void touch_fade_changed(void *user) {
+    const InputRuntime *rt = static_cast<const InputRuntime *>(user);
+    zp_touch_controls_fade(kTouchFadeSeconds[zcfg_get_int(rt->options->touch_fade)]);
+}
+#endif
+
 InputRuntime *input_start(InputOptions *o, int log, const std::string &game) {
     InputRuntime *rt = new InputRuntime();
     rt->options = o;
@@ -683,6 +704,10 @@ InputRuntime *input_start(InputOptions *o, int log, const std::string &game) {
         zcfg_on_change(option, ports_changed, rt);
     zcfg_on_change(o->active, scheme_changed, rt);
     zcfg_on_change(o->swap_confirm, scheme_changed, rt);
+#if defined(__ANDROID__)
+    zcfg_on_change(o->touch_fade, touch_fade_changed, rt);
+    touch_fade_changed(rt);
+#endif
     zcfg_on_change(o->button_symbols, symbols_changed, rt);
     for (ZcfgOption *option : o->game_scheme)
         zcfg_on_change(option, scheme_changed, rt);

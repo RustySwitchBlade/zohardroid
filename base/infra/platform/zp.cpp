@@ -1609,6 +1609,10 @@ void zp_touch_controls_menu(bool open) {
     android_call_int("menuState", open ? 1 : 0, 0);
 }
 
+void zp_touch_controls_fade(int seconds) {
+    android_call_int("touchControlsFade", seconds, 0);
+}
+
 bool zp_touch_controls_edit(void) {
     return android_call_int("editTouchControls", 0, 0) != 0;
 }
@@ -1843,6 +1847,9 @@ void zp_save_file_dialog(ZpWindow *, const char *, const char *default_name, con
 }
 
 void zp_perf_monitor(int fps_tenths, int cpu_percent, int gpu_hundredths_ms, int memory_mib) {
+    /* Of all the cores the phone has, also those it has switched off at the moment. */
+    static const int cores = static_cast<int>(std::max(1L, sysconf(_SC_NPROCESSORS_CONF)));
+    cpu_percent = (cpu_percent + cores / 2) / cores;
     JNIEnv *env = nullptr;
     jobject activity = nullptr;
     if (!android_activity(&env, &activity))
@@ -2024,6 +2031,9 @@ int zp_spawn_self(const char *const *argv, int *exit_code) {
 }
 
 void zp_report_exit_status(int) {
+}
+
+void zp_touch_controls_fade(int) {
 }
 
 void zp_touch_controls_menu(bool) {
