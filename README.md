@@ -31,6 +31,7 @@ New in 0.4.3-android14:
 - The touch controls fade out when you haven't touched the screen for a while (10 seconds, or what you choose in **Settings > Controls > Hide when not used**), and right away when you use a controller. A touch brings them back. Tested with imitated controller input only, not with a real controller yet.
 - Much shorter starts on phones with a PowerVR Rogue chip: 2 to 4 seconds on an Umidigi A3S instead of 26 at every start.
 - On such a phone with the same chip and driver as the Umidigi A3S, *Lighting* and *Shadows* no longer close the game: what the driver can't do stays off.
+- Two cheats for Episode I, for your party only: *Start battles with 6 AP* and *6 AP every turn* (**Settings > Gameplay > Cheats**).
 - The CPU figure on the screen counts the whole processor, not one core.
 
 New in 0.4.3-android13:
