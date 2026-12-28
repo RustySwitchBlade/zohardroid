@@ -779,7 +779,7 @@
 "settings.input.touch_fade.choice.30" = "30 segundos"
 "settings.input.touch_fade.choice.60" = "1 minuto"
 "settings.input.touch_fade.label" = "Ocultar si no se usan"
-"settings.input.touch_fade" = "Cuánto tiempo siguen en pantalla los botones después de tu último toque. Luego se desvanecen.\nToca la pantalla en cualquier sitio para que vuelvan. También funcionan ocultos: un toque donde hay un botón lo pulsa. Solo el símbolo de estos ajustes tiene que verse antes."
+"settings.input.touch_fade" = "Cuánto tiempo siguen en pantalla los botones después de tu último toque. Luego se desvanecen. También se van cuando usas un mando.\nToca la pantalla en cualquier sitio para que vuelvan. También funcionan ocultos: un toque donde hay un botón lo pulsa. Solo el símbolo de estos ajustes tiene que verse antes.\nEn un mando, el botón Inicio, o R1 y Start a la vez, abre estos ajustes."
 "settings.input.swap_confirm.label" = "Intercambiar Aceptar y Cancelar en el juego"
 "settings.input.swap_confirm.label.touch" = "En el juego"
 "settings.input.swap_confirm" = "Intercambia Equis (A) y Círculo (B) dentro de los juegos (incluidos los iconos en pantalla de Equis/Círculo o A/B) para confirmar con el botón inferior y cancelar con el botón derecho.\nSe aplica a todos los perfiles de controles sin cambiar las asignaciones guardadas."

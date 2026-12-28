@@ -34,7 +34,8 @@ import java.util.Map;
  * is a click, a finger moved up or down turns the list as a wheel does, one moved sideways drags (a
  * slider).
  *
- * When no finger was on the screen for a time that the player chooses (setFadeAfter), the controls fade out. They stay
+ * When no finger was on the screen for a time that the player chooses (setFadeAfter), or a controller is used
+ * (controllerUsed), the controls fade out. They stay
  * where they are: a touch brings them back, and one that lands on a control works it at once, but for the Zohar.
  *
  * The player moves the parts and makes them larger or smaller on a screen of its own (startEdit), which the
@@ -132,14 +133,26 @@ public final class TouchControls extends View {
     }
 
     private void fadeOut() {
-        // A finger that rests on a control, the settings and the screen for moving the controls keep them.
-        boolean busy = mMenuOpen || mEditing;
-        for (Control c : mControls)
-            busy |= c.pointer != -1;
-        if (busy)
+        if (busy())
             postDelayed(mFadeOut, mFadeAfterMs);
         else
             fadeTo(0f, FADE_OUT_MS);
+    }
+
+    /** A finger that rests on a control, the settings and the screen for moving the controls keep them. */
+    private boolean busy() {
+        boolean busy = mMenuOpen || mEditing;
+        for (Control c : mControls)
+            busy |= c.pointer != -1;
+        return busy;
+    }
+
+    /** The player uses a controller: the controls are in the way and go at once, until the next touch. */
+    public void controllerUsed() {
+        if (mFadeTo == 0f || busy())
+            return;
+        removeCallbacks(mFadeOut);
+        fadeTo(0f, FADE_OUT_MS);
     }
 
     private void fadeTo(float shown, int ms) {

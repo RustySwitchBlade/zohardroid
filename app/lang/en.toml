@@ -781,7 +781,7 @@
 "settings.input.touch_fade.choice.30" = "30 seconds"
 "settings.input.touch_fade.choice.60" = "1 minute"
 "settings.input.touch_fade.label" = "Hide when not used"
-"settings.input.touch_fade" = "How long the buttons on the screen stay after your last touch. Then they fade out.\nTouch the screen anywhere to bring them back. They work while hidden, too: a touch where a button is presses it. Only the symbol for these settings has to show first."
+"settings.input.touch_fade" = "How long the buttons on the screen stay after your last touch. Then they fade out. They also go when you use a controller.\nTouch the screen anywhere to bring them back. They work while hidden, too: a touch where a button is presses it. Only the symbol for these settings has to show first.\nOn a controller the Home button, or R1 and Start together, opens these settings."
 "settings.input.swap_confirm.label" = "Swap Confirm and Cancel in-game"
 "settings.input.swap_confirm.label.touch" = "In the game"
 "settings.input.swap_confirm" = "Swaps Cross (A) and Circle (B) inside the games (including on-screen Cross/Circle or A/B button prompts) so the bottom face button confirms and the right face button cancels.\nApplies to every control profile without changing saved bindings."

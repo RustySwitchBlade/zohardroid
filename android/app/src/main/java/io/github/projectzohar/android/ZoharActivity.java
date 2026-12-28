@@ -16,6 +16,8 @@ import android.os.storage.StorageVolume;
 import android.provider.DocumentsContract;
 import android.provider.OpenableColumns;
 import android.util.Log;
+import android.view.InputDevice;
+import android.view.MotionEvent;
 import android.view.View;
 import android.view.ViewGroup;
 import android.view.Window;
@@ -54,6 +56,12 @@ public class ZoharActivity extends SDLActivity {
     static final int RUNNING = -1000;
     /** The time an activity may take to come up in its process before its absence counts. */
     private static final long START_MS = 10000;
+
+    private static final int[] CONTROLLER_AXES = {MotionEvent.AXIS_X, MotionEvent.AXIS_Y, MotionEvent.AXIS_Z,
+            MotionEvent.AXIS_RZ, MotionEvent.AXIS_HAT_X, MotionEvent.AXIS_HAT_Y, MotionEvent.AXIS_LTRIGGER,
+            MotionEvent.AXIS_RTRIGGER, MotionEvent.AXIS_GAS, MotionEvent.AXIS_BRAKE};
+    /** How far of its way an axis is moved by a player: a worn stick moves a little by itself. */
+    private static final float CONTROLLER_USED = 0.3f;
 
     private long mStartedAt;
     /** The gamepad on the screen, in a game session. Null in the launcher, whose screens are touched directly. */
@@ -468,7 +476,22 @@ public class ZoharActivity extends SDLActivity {
                 mTouchControls.backFromEdit();
             return true;
         }
+        if (mTouchControls != null && (event.isFromSource(InputDevice.SOURCE_GAMEPAD)
+                || event.isFromSource(InputDevice.SOURCE_JOYSTICK)))
+            mTouchControls.controllerUsed();
         return super.dispatchKeyEvent(event);
+    }
+
+    /** The sticks, triggers and the cross of a controller. The gamepad on the screen sends no events of this kind. */
+    @Override
+    public boolean dispatchGenericMotionEvent(MotionEvent event) {
+        if (mTouchControls != null && event.isFromSource(InputDevice.SOURCE_JOYSTICK))
+            for (int axis : CONTROLLER_AXES)
+                if (Math.abs(event.getAxisValue(axis)) >= CONTROLLER_USED) {
+                    mTouchControls.controllerUsed();
+                    break;
+                }
+        return super.dispatchGenericMotionEvent(event);
     }
 
     /** Called by the native code while it loads and was left: 1 once it is in front again with a surface. */
