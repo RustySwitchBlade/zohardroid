@@ -58,6 +58,7 @@ add_library(zohar_base STATIC
     render/services/zr_bounce.cpp
     render/services/zr_cinema.cpp
     render/services/zr_picture.cpp
+    render/services/zr_queue.cpp
     render/services/zr_reflect.cpp
     render/services/zr_scene.cpp
     render/services/zr_scene_history.cpp

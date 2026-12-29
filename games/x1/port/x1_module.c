@@ -90,7 +90,11 @@ static int run(const ZGameRunArgs *args) {
         x1_script_debug_set_break(args->debug_break);
 
     /* The game's own entry: system initialisation, then the thread module runs until the game asks to exit. */
+    if (args->render)
+        zr_context_set_draw_thread(args->render, 1);
     x1_main(args->argc, (char **)args->argv);
+    if (args->render)
+        zr_context_set_draw_thread(args->render, 0);
     reason = x1_xglThreadExitReason();
     x1_battle_ui_release();
     x1_font_twin_drop();

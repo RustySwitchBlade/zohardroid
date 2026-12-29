@@ -7,6 +7,7 @@
 #include "zr_dds.h"
 #include "zr_effects_internal.h"
 #include "zr_picture.h"
+#include "zr_queue.h"
 #include "zr_reflect.h"
 #include "zr_replace.h"
 #include "zr_shadow.h"
@@ -33,6 +34,7 @@
 #include <functional>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <thread>
 #include <utility>
 #include <vector>
@@ -191,6 +193,13 @@ int log_channel() {
     return channel;
 }
 
+/* The bytes of count things that a queued call reads (zr_queue.h). */
+inline size_t queued_bytes(int count, size_t size) {
+    return count > 0 ? static_cast<size_t>(count) * size : 0;
+}
+/* An image larger than this is not copied for the queue: a movie's pictures, a background. */
+constexpr size_t kQueuedPixels = 128 * 1024;
+
 } // namespace
 
 struct ZrImage {
@@ -210,6 +219,7 @@ struct ZrImage {
     /* The lowest alpha byte in the low byte and the highest in the next, over every update so
      * far (0x00FF before the first), so that it holds whichever update a draw sees. */
     std::atomic<uint32_t> alpha_range{0x00FFu};
+    std::atomic<int> updates_queued{0}; /* updates that wait in the queue (zr_queue.h): scale is not known before them */
 };
 
 struct ZrFrame {
@@ -500,6 +510,7 @@ struct ZrContext {
     uint64_t limiter_num = 0, limiter_den = 0;           /* its period as last set */
     std::atomic<uint64_t> frames{0};
     std::atomic<uint64_t> submitted{0};
+    std::atomic<uint64_t> called{0}; /* the same with the frames whose zr_frame_submit is queued (zr_queue.h) */
 
     /* The time between two presents, kept for zr_context_take_present_intervals. */
     std::mutex present_mutex;
@@ -4649,12 +4660,16 @@ void zr_frame_scene_contact(ZrFrame *f, uint16_t contact) {
 }
 
 void zr_frame_set_tag(ZrFrame *f, uint32_t tag) {
+    if (zr_queue::takes())
+        return zr_queue::add([=](const void *const *) { zr_frame_set_tag(f, tag); });
     zr_frame_settle(f);
     if (f)
         f->tag = tag;
 }
 
 void zr_frame_layer_begin(ZrFrame *f, int layer) {
+    if (zr_queue::takes())
+        return zr_queue::add([=](const void *const *) { zr_frame_layer_begin(f, layer); });
     zr_frame_settle(f);
     if (!f)
         return;
@@ -4667,6 +4682,8 @@ void zr_frame_layer_begin(ZrFrame *f, int layer) {
 }
 
 void zr_frame_layer_end(ZrFrame *f) {
+    if (zr_queue::takes())
+        return zr_queue::add([=](const void *const *) { zr_frame_layer_end(f); });
     zr_frame_settle(f);
     if (!f || f->layer_depth == 0)
         return;
@@ -4676,10 +4693,13 @@ void zr_frame_layer_end(ZrFrame *f) {
 }
 
 int zr_frame_layer(const ZrFrame *f) {
+    zr_queue::finish();
     return f ? f->layer : ZR_LAYER_SCENE;
 }
 
 void zr_frame_set_cinema(ZrFrame *f, int enabled) {
+    if (zr_queue::takes())
+        return zr_queue::add([=](const void *const *) { zr_frame_set_cinema(f, enabled); });
     zr_frame_settle(f);
     if (f)
         f->cinema_enabled = enabled != 0;
@@ -4921,7 +4941,7 @@ uint64_t zr_context_frames(ZrContext *c) {
 }
 
 uint64_t zr_context_submitted(ZrContext *c) {
-    return c->submitted.load();
+    return zr_queue::on_thread() ? c->submitted.load() : c->called.load();
 }
 
 int zr_context_threaded(ZrContext *c) {
@@ -5230,6 +5250,8 @@ ZrContext *zr_frame_context(ZrFrame *f) {
 }
 
 void zr_frame_keep_begin(ZrFrame *f) {
+    if (zr_queue::takes())
+        return zr_queue::add([=](const void *const *) { zr_frame_keep_begin(f); });
     zr_frame_settle(f);
     if (!f)
         return;
@@ -5239,6 +5261,8 @@ void zr_frame_keep_begin(ZrFrame *f) {
 }
 
 void zr_frame_keep_end(ZrFrame *f, int slot) {
+    if (zr_queue::takes())
+        return zr_queue::add([=](const void *const *) { zr_frame_keep_end(f, slot); });
     zr_frame_settle(f);
     if (!f || f->keep_command < 0)
         return;
@@ -5292,6 +5316,8 @@ void zr_frame_keep_end(ZrFrame *f, int slot) {
 }
 
 void zr_frame_keep_replay(ZrFrame *f, int slot) {
+    if (zr_queue::takes())
+        return zr_queue::add([=](const void *const *) { zr_frame_keep_replay(f, slot); });
     zr_frame_settle(f);
     if (!f || slot < 0 || slot >= ZR_KEEP_SLOTS)
         return;
@@ -5330,6 +5356,8 @@ void zr_frame_keep_replay(ZrFrame *f, int slot) {
 }
 
 void zr_context_keep_clear(ZrContext *c, int slot) {
+    if (zr_queue::takes())
+        return zr_queue::add([=](const void *const *) { zr_context_keep_clear(c, slot); });
     if (!c)
         return;
     for (int i = 0; i < ZR_KEEP_SLOTS; i++) {
@@ -5353,6 +5381,15 @@ void zr_frame_set_scene_slot(ZrFrame *f, void *data, void (*destroy)(void *)) {
 }
 
 void zr_frame_submit(ZrFrame *frame) {
+    if (zr_queue::takes()) {
+        frame->context->called.fetch_add(1);
+        zr_queue::add([=](const void *const *) {
+            zr_frame_submit(frame);
+            zr_queue::frame_done();
+        });
+        zr_queue::handed_over();
+        return;
+    }
     zr_frame_settle(frame);
     ZrContext *c = frame->context;
     zr_target_aux_end(frame);
@@ -5366,6 +5403,8 @@ void zr_frame_submit(ZrFrame *frame) {
         c->pending_ops.clear();
     }
     c->submitted.fetch_add(1);
+    if (!zr_queue::on_thread())
+        c->called.fetch_add(1);
     if (!c->threaded) {
         c->execute(frame);
         return;
@@ -5376,7 +5415,10 @@ void zr_frame_submit(ZrFrame *frame) {
      * is handed over. The game builds frame N+1 while the render thread executes frame N and
      * never runs further ahead, so a picture is shown no later than without the thread. */
     {
-        ZpPerfWait wait;
+        /* The queue's thread waits beside the game's work, not inside it. */
+        std::optional<ZpPerfWait> wait;
+        if (!zr_queue::on_thread())
+            wait.emplace();
         c->queue_changed.wait(lock, [&] { return c->queue.empty() && !c->busy; });
     }
     c->queue.push_back(frame);
@@ -5384,7 +5426,16 @@ void zr_frame_submit(ZrFrame *frame) {
     c->queue_changed.notify_all();
 }
 
+void zr_context_set_draw_thread(ZrContext *c, int enabled) {
+    static const bool wanted = zr_phone_way("ZOHAR_DRAW_THREAD");
+    if (enabled && wanted && c && c->threaded)
+        zr_queue::start();
+    else
+        zr_queue::stop();
+}
+
 void zr_context_finish(ZrContext *c) {
+    zr_queue::finish();
     if (!c->threaded)
         return;
     ZpPerfWait wait;
@@ -5409,16 +5460,21 @@ void zr_context_set_present_min_interval(ZrContext *c, uint64_t interval_ns) {
 }
 
 void zr_frame_hold(ZrContext *c, int enabled) {
+    if (zr_queue::takes())
+        return zr_queue::add([=](const void *const *) { zr_frame_hold(c, enabled); });
     c->hold.store(enabled != 0);
 }
 
 void zr_frame_line_blend(ZrContext *c, int lines, int weight) {
+    if (zr_queue::takes())
+        return zr_queue::add([=](const void *const *) { zr_frame_line_blend(c, lines, weight); });
     lines = std::clamp(lines, 0, ZR_GAME_HEIGHT - 1);
     weight = std::clamp(weight, 0, 255);
     c->line_blend.store(lines << 8 | weight);
 }
 
 void zr_frame_line_blend_get(const ZrContext *c, int *lines, int *weight) {
+    zr_queue::finish();
     const int blend = c->line_blend.load();
     if (lines)
         *lines = blend >> 8;
@@ -5495,6 +5551,8 @@ void zr_present_rect_wide(int window_width, int window_height, int scale_mode, i
 }
 
 void zr_clear(ZrFrame *f, int color, int depth, uint32_t rgba) {
+    if (zr_queue::takes())
+        return zr_queue::add([=](const void *const *) { zr_clear(f, color, depth, rgba); });
     zr_frame_settle(f);
     if (!color && !depth)
         return;
@@ -5522,6 +5580,9 @@ void indexed_draw(ZrFrame *f, const Zr2dVertex *vertices, int vertex_count, cons
 } // namespace
 
 void zr_2d_set_state(ZrFrame *f, const ZrState *state) {
+    if (zr_queue::takes())
+        return zr_queue::add([=](const void *const *p) { zr_2d_set_state(f, static_cast<const ZrState *>(p[0])); },
+                             {{state, sizeof(*state)}});
     zr_frame_settle(f);
     const bool was_scene = f->scene_state;
     f->scene_state = false;
@@ -5579,6 +5640,8 @@ void zr_2d_set_state(ZrFrame *f, const ZrState *state) {
 }
 
 void zr_frame_set_anchor(ZrFrame *f, int anchor) {
+    if (zr_queue::takes())
+        return zr_queue::add([=](const void *const *) { zr_frame_set_anchor(f, anchor); });
     zr_frame_settle(f);
     if (!f || f->anchor == anchor)
         return;
@@ -5588,6 +5651,8 @@ void zr_frame_set_anchor(ZrFrame *f, int anchor) {
 }
 
 void zr_frame_set_depth_feather(ZrFrame *f, int mode) {
+    if (zr_queue::takes())
+        return zr_queue::add([=](const void *const *) { zr_frame_set_depth_feather(f, mode); });
     zr_frame_settle(f);
     if (!f)
         return;
@@ -5599,6 +5664,9 @@ void zr_frame_set_depth_feather(ZrFrame *f, int mode) {
 }
 
 void zr_2d_sprite(ZrFrame *f, const Zr2dVertex corners[2]) {
+    if (zr_queue::takes())
+        return zr_queue::add([=](const void *const *p) { zr_2d_sprite(f, static_cast<const Zr2dVertex *>(p[0])); },
+                             {{corners, 2 * sizeof(Zr2dVertex)}});
     zr_frame_settle(f);
     note_state(f);
     /* The second corner gives color, depth and fog to the whole rectangle. */
@@ -5764,6 +5832,9 @@ void zr_2d_sprite(ZrFrame *f, const Zr2dVertex corners[2]) {
 }
 
 void zr_2d_triangles(ZrFrame *f, const Zr2dVertex *vertices, int count) {
+    if (zr_queue::takes())
+        return zr_queue::add([=](const void *const *p) { zr_2d_triangles(f, static_cast<const Zr2dVertex *>(p[0]), count); },
+                             {{vertices, queued_bytes(count, sizeof(Zr2dVertex))}});
     zr_frame_settle(f);
     note_state(f);
     count -= count % 3;
@@ -5774,6 +5845,9 @@ void zr_2d_triangles(ZrFrame *f, const Zr2dVertex *vertices, int count) {
 }
 
 void zr_2d_indexed(ZrFrame *f, const Zr2dVertex *vertices, int vertex_count, const uint32_t *indices, int index_count) {
+    if (zr_queue::takes())
+        return zr_queue::add([=](const void *const *p) { zr_2d_indexed(f, static_cast<const Zr2dVertex *>(p[0]), vertex_count, static_cast<const uint32_t *>(p[1]), index_count); },
+                             {{vertices, queued_bytes(vertex_count, sizeof(Zr2dVertex))}, {indices, queued_bytes(index_count, sizeof(uint32_t))}});
     zr_frame_settle(f);
     note_state(f);
     vertices = placed(f, vertices, vertex_count, f->placed_scratch);
@@ -6191,6 +6265,9 @@ void zr_frame_convert(const Zr2dVertex *v, ZrGpuVertex *out) {
 }
 
 void zr_2d_strip(ZrFrame *f, const Zr2dVertex *vertices, int count) {
+    if (zr_queue::takes())
+        return zr_queue::add([=](const void *const *p) { zr_2d_strip(f, static_cast<const Zr2dVertex *>(p[0]), count); },
+                             {{vertices, queued_bytes(count, sizeof(Zr2dVertex))}});
     zr_frame_settle(f);
     note_state(f);
     if (count < 3)
@@ -6253,6 +6330,9 @@ const ZrGpuSurface *zr_frame_surface(ZrFrame *f, size_t *count) {
 }
 
 void zr_2d_fan(ZrFrame *f, const Zr2dVertex *vertices, int count) {
+    if (zr_queue::takes())
+        return zr_queue::add([=](const void *const *p) { zr_2d_fan(f, static_cast<const Zr2dVertex *>(p[0]), count); },
+                             {{vertices, queued_bytes(count, sizeof(Zr2dVertex))}});
     zr_frame_settle(f);
     note_state(f);
     if (count < 3)
@@ -6268,6 +6348,9 @@ void zr_2d_fan(ZrFrame *f, const Zr2dVertex *vertices, int count) {
 }
 
 void zr_2d_lines(ZrFrame *f, const Zr2dVertex *vertices, int count) {
+    if (zr_queue::takes())
+        return zr_queue::add([=](const void *const *p) { zr_2d_lines(f, static_cast<const Zr2dVertex *>(p[0]), count); },
+                             {{vertices, queued_bytes(count, sizeof(Zr2dVertex))}});
     zr_frame_settle(f);
     note_state(f);
     count -= count % 2;
@@ -6333,6 +6416,8 @@ void target_capture(ZrFrame *f, int slot, bool frame_only, const float *area = n
 } // namespace
 
 void zr_target_capture_area(ZrFrame *f, int slot, float x0, float y0, float x1, float y1) {
+    if (zr_queue::takes())
+        return zr_queue::add([=](const void *const *) { zr_target_capture_area(f, slot, x0, y0, x1, y1); });
     const float left = static_cast<float>(zr_frame_picture_extend(f));
     const float area[4] = {x0 + left, y0, x1 + left, y1};
     target_capture(f, slot, true, area);
@@ -6344,6 +6429,8 @@ int zr_mask_marks(void) {
 }
 
 void zr_target_capture(ZrFrame *f, int slot) {
+    if (zr_queue::takes())
+        return zr_queue::add([=](const void *const *) { zr_target_capture(f, slot); });
     target_capture(f, slot, false);
 }
 
@@ -6353,10 +6440,14 @@ int zr_spares_captures(void) {
 }
 
 void zr_target_capture_for_frame(ZrFrame *f, int slot) {
+    if (zr_queue::takes())
+        return zr_queue::add([=](const void *const *) { zr_target_capture_for_frame(f, slot); });
     target_capture(f, slot, true);
 }
 
 void zr_target_page_begin(ZrFrame *f, int slot) {
+    if (zr_queue::takes())
+        return zr_queue::add([=](const void *const *) { zr_target_page_begin(f, slot); });
     zr_frame_settle(f);
     if (!f || slot < 0 || slot >= ZR_CAPTURE_SLOTS || f->aux_open ||
         (f->page_open && slot == f->page_slot && !f->page_native))
@@ -6372,6 +6463,8 @@ void zr_target_page_begin(ZrFrame *f, int slot) {
 }
 
 void zr_target_page_begin_native(ZrFrame *f, int slot) {
+    if (zr_queue::takes())
+        return zr_queue::add([=](const void *const *) { zr_target_page_begin_native(f, slot); });
     zr_frame_settle(f);
     if (!f || slot < 0 || slot >= ZR_CAPTURE_SLOTS || f->aux_open ||
         (f->page_open && slot == f->page_slot && f->page_native))
@@ -6388,6 +6481,8 @@ void zr_target_page_begin_native(ZrFrame *f, int slot) {
 }
 
 void zr_target_page_end(ZrFrame *f) {
+    if (zr_queue::takes())
+        return zr_queue::add([=](const void *const *) { zr_target_page_end(f); });
     zr_frame_settle(f);
     if (!f || !f->page_open)
         return;
@@ -6400,6 +6495,8 @@ void zr_target_page_end(ZrFrame *f) {
 }
 
 void zr_target_downsample(ZrFrame *f, int from_slot, int to_slot) {
+    if (zr_queue::takes())
+        return zr_queue::add([=](const void *const *) { zr_target_downsample(f, from_slot, to_slot); });
     zr_frame_settle(f);
     if (!f || from_slot < 0 || from_slot >= ZR_CAPTURE_SLOTS || to_slot < 0 || to_slot >= ZR_CAPTURE_SLOTS ||
         from_slot == to_slot || f->aux_open || (f->page_open && to_slot == f->page_slot))
@@ -7018,6 +7115,10 @@ void zr_context_picture_options(ZrContext *c, ZrPictureOptions *out) {
 }
 
 bool zr_frame_reflections(ZrFrame *f) {
+    if (zr_queue::takes()) {
+        zr_queue::add([=](const void *const *) { zr_frame_reflections(f); });
+        return f && f->picture.reflections; /* as the frame began */
+    }
     zr_frame_settle(f);
     if (!f || !f->picture.reflections)
         return false;
@@ -7029,6 +7130,7 @@ bool zr_frame_reflections(ZrFrame *f) {
 }
 
 bool zr_frame_glow(ZrFrame *f, int slot) {
+    zr_queue::finish();
     zr_frame_settle(f);
     if (!f || !f->picture.glow || slot < 0 || slot >= ZR_CAPTURE_SLOTS || f->aux_open || f->page_open)
         return false;
@@ -7074,6 +7176,8 @@ int zr_target_read_output(ZrContext *c, int kind, int *width, int *height, void 
 }
 
 void zr_target_aux_begin(ZrFrame *f, int width, int height) {
+    if (zr_queue::takes())
+        return zr_queue::add([=](const void *const *) { zr_target_aux_begin(f, width, height); });
     zr_frame_settle(f);
     if (f->aux_open) {
         static bool reported = false;
@@ -7108,6 +7212,8 @@ void zr_target_aux_begin(ZrFrame *f, int width, int height) {
 }
 
 void zr_target_aux_end(ZrFrame *f) {
+    if (zr_queue::takes())
+        return zr_queue::add([=](const void *const *) { zr_target_aux_end(f); });
     zr_frame_settle(f);
     if (!f->aux_open)
         return;
@@ -7118,6 +7224,9 @@ void zr_target_aux_end(ZrFrame *f) {
 }
 
 void zr_fx_draw_capture(ZrFrame *f, int slot, const ZrState *state, const float uv_rect[4], uint32_t rgba) {
+    if (zr_queue::takes())
+        return zr_queue::add([=](const void *const *p) { zr_fx_draw_capture(f, slot, static_cast<const ZrState *>(p[0]), static_cast<const float *>(p[1]), rgba); },
+                             {{state, sizeof(*state)}, {uv_rect, 4 * sizeof(float)}});
     zr_frame_settle(f);
     if (slot < 0 || slot >= ZR_CAPTURE_SLOTS)
         return;
@@ -7151,6 +7260,7 @@ float device_position(float position, float scale, int size, bool down) {
 
 bool zr_fx_add_copies(ZrFrame *f, const ZrState *state, const Zr2dVertex corners[2], const int16_t offsets[][2],
                       int count) {
+    zr_queue::finish();
     zr_frame_settle(f);
     if (!f || !state || !corners || !offsets || count <= 0 || count > ZR_FX_COPIES_MAX || !f->page_open ||
         f->aux_open || f->keep_command >= 0)
@@ -7226,6 +7336,9 @@ bool zr_fx_add_copies(ZrFrame *f, const ZrState *state, const Zr2dVertex corners
 }
 
 void zr_fx_draw_capture_rects(ZrFrame *f, int slot, const ZrState *state, const ZrFxRect *rects, int count) {
+    if (zr_queue::takes())
+        return zr_queue::add([=](const void *const *p) { zr_fx_draw_capture_rects(f, slot, static_cast<const ZrState *>(p[0]), static_cast<const ZrFxRect *>(p[1]), count); },
+                             {{state, sizeof(*state)}, {rects, queued_bytes(count, sizeof(ZrFxRect))}});
     zr_frame_settle(f);
     if (slot < 0 || slot >= ZR_CAPTURE_SLOTS || count <= 0)
         return;
@@ -7250,6 +7363,8 @@ ZrImage *zr_image_create(ZrContext *c, int width, int height) {
 }
 
 void zr_image_set_movie(ZrImage *image, bool movie) {
+    if (zr_queue::takes())
+        return zr_queue::add([=](const void *const *) { zr_image_set_movie(image, movie); });
     if (image)
         image->movie = movie;
 }
@@ -7359,6 +7474,18 @@ void update_replaced(ZrImage *image, bool levels, int alpha_reference) {
 } // namespace
 
 void zr_image_update(ZrImage *image, const void *rgba_pixels) {
+    if (zr_queue::takes()) {
+        if (image_bytes(image) <= kQueuedPixels) {
+            image->updates_queued.fetch_add(1);
+            return zr_queue::add(
+                [=](const void *const *p) {
+                    zr_image_update(image, p[0]);
+                    image->updates_queued.fetch_sub(1);
+                },
+                {{rgba_pixels, image_bytes(image)}});
+        }
+        zr_queue::finish();
+    }
     image->replacement.reset();
     image->replaced_complete = false;
     image->scale = 1;
@@ -7376,6 +7503,8 @@ void zr_image_update(ZrImage *image, const void *rgba_pixels) {
 }
 
 void zr_image_update_levels(ZrImage *image, int levels, const void *rgba_pixels) {
+    if (zr_queue::takes())
+        zr_queue::finish();
     levels = std::clamp(levels, 1, 16);
     image->replaced_complete = false;
     image->scale = 1;
@@ -7405,6 +7534,8 @@ void zr_image_update_levels(ZrImage *image, int levels, const void *rgba_pixels)
 }
 
 void zr_image_destroy(ZrImage *image) {
+    if (zr_queue::takes())
+        return zr_queue::add([=](const void *const *) { zr_image_destroy(image); });
     if (!image)
         return;
     ImageOp op;
@@ -7415,6 +7546,23 @@ void zr_image_destroy(ZrImage *image) {
 }
 
 void zr_image_update_twin(ZrImage *image, const void *rgba_pixels, const ZrTwinImage *twin) {
+    if (zr_queue::takes()) {
+        const size_t bytes = image_bytes(image);
+        if (bytes <= kQueuedPixels) {
+            const int index = twin ? twin->index : 0;
+            const char *path = twin ? twin->path : nullptr, *window = twin ? twin->window : nullptr;
+            const bool named = twin != nullptr;
+            image->updates_queued.fetch_add(1);
+            return zr_queue::add(
+                [=](const void *const *p) {
+                    const ZrTwinImage from = {static_cast<const char *>(p[1]), index, static_cast<const char *>(p[2])};
+                    zr_image_update_twin(image, p[0], named ? &from : nullptr);
+                    image->updates_queued.fetch_sub(1);
+                },
+                {{rgba_pixels, bytes}, {path, path ? std::strlen(path) + 1 : 0}, {window, window ? std::strlen(window) + 1 : 0}});
+        }
+        zr_queue::finish();
+    }
     zr_replace::State *replace = image->context->replace;
     std::shared_ptr<const zr_replace::Picture> picture =
         zr_replace::active(replace)
@@ -7491,6 +7639,8 @@ void pad_cell_sheet(const uint8_t *src, int src_w, int columns, int rows, int ce
 
 void zr_image_update_twin_padded(ZrImage *image, const void *unpadded_rgba, int columns, int rows, int cell_width,
                                  int cell_height, int border, const ZrTwinImage *twin) {
+    if (zr_queue::takes())
+        zr_queue::finish();
     if (!image || !unpadded_rgba || columns <= 0 || rows <= 0 || cell_width <= 0 || cell_height <= 0 || border < 0)
         return;
     const int src_w = columns * cell_width;
@@ -7569,6 +7719,7 @@ bool zr_image_replaced_levels(ZrImage *image, int alpha_reference) {
 }
 
 void zr_context_set_image_files(ZrContext *c, ZfsSystem *files) {
+    zr_queue::finish();
     if (!c->replace)
         c->replace = zr_replace::create();
     zr_replace::set_files(c->replace, files);
@@ -7579,12 +7730,14 @@ bool zr_context_images_named(ZrContext *c) {
 }
 
 void zr_context_set_letters(ZrContext *c, ZrLetters *bold, ZrLetters *thin, const ZrLetterSheet *sheets, int count) {
+    zr_queue::finish();
     if (!c->replace)
         c->replace = zr_replace::create();
     zr_replace::set_letters(c->replace, bold, thin, sheets, count);
 }
 
 void zr_context_set_image_dump(ZrContext *c, const char *folder) {
+    zr_queue::finish();
     if (!c->replace)
         c->replace = zr_replace::create();
     zr_replace::set_dump(c->replace, folder);
@@ -7598,5 +7751,7 @@ void zr_image_size(const ZrImage *image, int *width, int *height) {
 }
 
 int zr_image_scale(const ZrImage *image) {
+    if (image && image->updates_queued.load() != 0)
+        zr_queue::finish();
     return image ? image->scale : 1;
 }

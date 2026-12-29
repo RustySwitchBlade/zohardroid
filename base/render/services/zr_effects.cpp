@@ -3,6 +3,7 @@
 #include "zohar/zr_effects.h"
 
 #include "zr_effects_internal.h"
+#include "zr_queue.h"
 
 #include "zohar/zlog.h"
 #include "zohar/zrt.h"
@@ -237,6 +238,7 @@ void zr_effects_note_view(ZrFrame *f, const ZrViewParams *view) {
 }
 
 int zr_effect_previous_view(ZrFrame *f, const ZrViewParams *view, ZrViewParams *previous_out) {
+    zr_queue::finish();
     if (view->camera.id == 0)
         return 0;
     std::lock_guard<std::mutex> lock(history.mutex);
@@ -328,6 +330,15 @@ void zr_effect_previous_strip(const ZrViewParams *previous, const ZrEffectVertex
 
 int zr_effect_quad(ZrFrame *f, const ZrViewParams *view, const float place[16], const ZrEffectVertex corners[4],
                    uint32_t flags, const ZrState *state) {
+    if (zr_queue::takes()) {
+        zr_queue::add(
+            [=](const void *const *p) {
+                zr_effect_quad(f, static_cast<const ZrViewParams *>(p[0]), static_cast<const float *>(p[1]),
+                               static_cast<const ZrEffectVertex *>(p[2]), flags, static_cast<const ZrState *>(p[3]));
+            },
+            {{view, sizeof(*view)}, {place, 16 * sizeof(float)}, {corners, 4 * sizeof(ZrEffectVertex)}, {state, sizeof(*state)}});
+        return 1;
+    }
     /* The results are the game's own only in its float mode: round toward zero, denormals
      * flushed. */
     ZDBG_ASSERT(zrt_float_mode_active());
@@ -354,6 +365,17 @@ int zr_effect_quad(ZrFrame *f, const ZrViewParams *view, const float place[16], 
 
 int zr_effect_strip(ZrFrame *f, const ZrViewParams *view, const ZrEffectVertex *points, int count, uint32_t flags,
                     const ZrState *state) {
+    if (zr_queue::takes()) {
+        zr_queue::add(
+            [=](const void *const *p) {
+                zr_effect_strip(f, static_cast<const ZrViewParams *>(p[0]), static_cast<const ZrEffectVertex *>(p[1]), count,
+                                flags, static_cast<const ZrState *>(p[2]));
+            },
+            {{view, sizeof(*view)},
+             {points, count > 0 ? static_cast<size_t>(count) * sizeof(ZrEffectVertex) : 0},
+             {state, sizeof(*state)}});
+        return 0;
+    }
     ZDBG_ASSERT(zrt_float_mode_active());
     const bool want_motion = zr_frame_wants_motion(f);
     if (want_motion)

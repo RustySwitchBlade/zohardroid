@@ -384,6 +384,11 @@ ZrFrame *zr_frame_begin(ZrContext *c);
  * waits until the frame before has been executed and presented, hands the frame over and
  * returns before it is drawn. */
 void zr_frame_submit(ZrFrame *frame);
+/* The drawing calls of a game's cooperative threads (zrt.h) copy what they are given and a thread of the renderer
+ * carries them out, in their order, while the game goes on (base/render/services/zr_queue.h). For a game whose drawing
+ * takes long enough to be worth it, on the phones (zr_phone.h, ZOHAR_DRAW_THREAD). Not from a cooperative thread, and
+ * off again before the session ends. */
+void zr_context_set_draw_thread(ZrContext *c, int enabled);
 /* The context a frame belongs to. */
 ZrContext *zr_frame_context(ZrFrame *f);
 /* One slot for the service that draws scenes into the frame (zr_scene.h). The frame calls

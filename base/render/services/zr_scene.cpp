@@ -23,6 +23,7 @@
 #include "zr_step_scan.h"
 #include "zr_contact.h"
 #include "zr_picture.h"
+#include "zr_queue.h"
 #include "zr_replace.h"
 #include "zr_shadow.h"
 #include "zr_views_internal.h"
@@ -301,13 +302,34 @@ struct CardBlock {
 
 } // namespace
 
+/* An image of a texture set, null until something draws it. The queue's thread makes the images of the models it draws
+ * while a game's thread asks for one of the same set (zr_queue.h). */
+class MadeImage {
+  public:
+    MadeImage(ZrImage *image = nullptr) : image_(image) {}
+    MadeImage(const MadeImage &other) : image_(static_cast<ZrImage *>(other)) {}
+    MadeImage &operator=(const MadeImage &other) {
+        return *this = static_cast<ZrImage *>(other);
+    }
+    MadeImage &operator=(ZrImage *image) {
+        image_.store(image, std::memory_order_release);
+        return *this;
+    }
+    operator ZrImage *() const {
+        return image_.load(std::memory_order_acquire);
+    }
+
+  private:
+    std::atomic<ZrImage *> image_;
+};
+
 struct ZrTextureSet {
     struct Image {
         uint32_t width, height;
         uint64_t offset;
         uint32_t base_block, buffer_width, pixel_format, x, y, palette_block;
         uint32_t levels; /* the smaller levels after the pixels */
-        ZrImage *image;
+        MadeImage image;
         bool generated; /* the image has the levels zr_texture_levels_generate made (video.mipmaps) */
     };
     ZrContext *context = nullptr;
@@ -1146,7 +1168,7 @@ Scene *scene_of(ZrFrame *f) {
                               zr_frame_wants_surface(f);
         scene->card_context = card;
         scene->sequence = frame_sequence.fetch_add(1) + 1;
-        scene->logic = zrt_clock_frame_count();
+        scene->logic = zr_queue::on_thread() ? zr_queue::scene_logic() : zrt_clock_frame_count();
         zr_frame_set_scene_slot(f, scene, destroy_scene);
     }
     return scene;
@@ -6568,6 +6590,8 @@ ZrModel *zr_model_open_memory(ZrContext *c, const void *twin, size_t size) {
 }
 
 void zr_model_close(ZrModel *model) {
+    if (zr_queue::takes())
+        return zr_queue::add([=](const void *const *) { zr_model_close(model); });
     if (!model)
         return;
     /* Rows that wait read its arrays and its prepared runs. */
@@ -6683,6 +6707,8 @@ ZrTextureSet *zr_texture_set_open_path(ZrContext *c, ZfsSystem *fs, const char *
 }
 
 void zr_texture_set_set_path(ZrTextureSet *set, const char *game_path) {
+    if (zr_queue::takes())
+        zr_queue::finish();
     if (set)
         set->path = game_path ? game_path : "";
 }
@@ -6701,6 +6727,8 @@ ZrTextureSet *zr_texture_set_open_memory(ZrContext *c, const void *twin, size_t 
 }
 
 void zr_texture_set_close(ZrTextureSet *set) {
+    if (zr_queue::takes())
+        return zr_queue::add([=](const void *const *) { zr_texture_set_close(set); });
     if (!set)
         return;
     drop_resident_set(set);
@@ -6719,6 +6747,13 @@ uint32_t zr_texture_set_image_count(const ZrTextureSet *set) {
 }
 
 ZrImage *zr_texture_set_image(ZrTextureSet *set, uint32_t index) {
+    if (zr_queue::takes()) {
+        if (index >= set->images.size())
+            return nullptr;
+        if (ZrImage *made = set->images[index].image)
+            return made;
+        zr_queue::finish();
+    }
     if (index >= set->images.size())
         return nullptr;
     ZrTextureSet::Image &image = set->images[index];
@@ -6730,19 +6765,20 @@ ZrImage *zr_texture_set_image(ZrTextureSet *set, uint32_t index) {
         } else {
             touch_resident_set(set);
         }
-        image.image = image.levels > 0 ? zr_image_create_levels(set->context, static_cast<int>(image.width),
+        ZrImage *const made = image.levels > 0 ? zr_image_create_levels(set->context, static_cast<int>(image.width),
                                                                  static_cast<int>(image.height),
                                                                  static_cast<int>(image.levels) + 1)
                                        : zr_image_create(set->context, static_cast<int>(image.width),
                                                          static_cast<int>(image.height));
-        if (image.image) {
+        if (made) {
             /* Where the picture comes from: the set's game path, the image's index and its window. */
             char window[160];
             std::snprintf(window, sizeof(window), "base 0x%X width %u format 0x%02X x %u y %u palette 0x%X",
                           image.base_block, image.buffer_width, image.pixel_format, image.x, image.y,
                           image.palette_block);
             const ZrTwinImage twin = {set->path.empty() ? nullptr : set->path.c_str(), static_cast<int>(index), window};
-            zr_image_update_twin(image.image, set->bytes.data + image.offset, &twin);
+            zr_image_update_twin(made, set->bytes.data + image.offset, &twin);
+            image.image = made;
             set->made++;
             release_made_set(set);
         }
@@ -6751,6 +6787,7 @@ ZrImage *zr_texture_set_image(ZrTextureSet *set, uint32_t index) {
 }
 
 int zr_model_bind(ZrModel *model, ZrTextureSet *set) {
+    zr_queue::finish();
     if (!model || !set)
         return Z_ERROR_INVALID_ARGUMENT;
     return bound_set(model, set)->missing;
@@ -6869,7 +6906,146 @@ void zr_scene_settle(ZrFrame *f) {
     row_jobs().settle(f);
 }
 
+/* ---- Queued calls (zr_queue.h) ---- */
+
+namespace {
+
+/* What the calling side keeps of the frame it builds, so that its calls have their answers at once: the light sets
+ * given, and the counters of the blocks it asked about. */
+struct CallerScene {
+    ZrFrame *frame = nullptr;
+    uint64_t number = 0; /* zr_context_submitted while the frame is built: a freed frame's place may be used again */
+    std::vector<ZrSceneLightSet> light_sets;
+    ZrSceneStats stats = {};
+    bool counted = false;
+};
+
+CallerScene &caller_scene(ZrFrame *f) {
+    static CallerScene &caller = *new CallerScene;
+    const uint64_t number = zr_context_submitted(zr_frame_context(f));
+    if (caller.frame != f || caller.number != number) {
+        caller.frame = f;
+        caller.number = number;
+        caller.light_sets.clear();
+        caller.stats = ZrSceneStats{};
+        caller.counted = false;
+        const uint64_t logic = zrt_clock_frame_count();
+        zr_queue::add([=](const void *const *) { zr_queue::set_scene_logic(logic); });
+    }
+    return caller;
+}
+
+/* The counters of zr_scene_cull_block. */
+void take_cull_stats(ZrSceneStats &to, const ZrSceneStats &from) {
+    to.blocks_given += from.blocks_given;
+    to.blocks_hidden += from.blocks_hidden;
+    to.cull_left_by_test_tested += from.cull_left_by_test_tested;
+    to.cull_left_by_test_untested += from.cull_left_by_test_untested;
+    for (size_t i = 0; i < std::size(to.cull_kept_by_test); i++)
+        to.cull_kept_by_test[i] += from.cull_kept_by_test[i];
+}
+
+/* A draw item in the queue with everything it points to, and the sphere of a shadow's caster. */
+struct QueuedItem {
+    ZrFrame *frame;
+    const float *sphere;
+    ZrDrawItem item;
+};
+
+/* Goes over what an item points to: counts the bytes first (memory null), then copies and sets the pointers. */
+struct ItemCopy {
+    uint8_t *memory;
+    size_t at;
+
+    template <typename T> void take(const T *&pointer, size_t count) {
+        if (!pointer)
+            return;
+        const size_t bytes = count * sizeof(T);
+        if (memory) {
+            std::memcpy(memory + at, pointer, bytes);
+            pointer = reinterpret_cast<const T *>(memory + at);
+        }
+        at += zr_queue::aligned(bytes);
+    }
+    /* The same for a thing that has pointers of its own: the copy, to go on with, or null while the bytes are counted. */
+    template <typename T> T *own(const T *&pointer) {
+        take(pointer, 1);
+        return memory ? const_cast<T *>(pointer) : nullptr;
+    }
+};
+
+void copy_item(ItemCopy &c, ZrDrawItem &item) {
+    const uint32_t materials = item.material_count;
+    c.take(item.part_matrix, 16);
+    c.take(item.world_matrix, 16);
+    c.take(item.bone_matrices, static_cast<size_t>(std::max(item.bone_count, 0)) * 16);
+    c.take(item.lights, 1);
+    c.take(item.fog, 1);
+    c.take(item.projection, 1);
+    if (item.highlight) {
+        ZrHighlightParams h = *item.highlight;
+        ZrHighlightParams *copy = c.own(item.highlight);
+        c.take(h.highlight_state, 1);
+        c.take(h.reflection_state, 1);
+        if (copy)
+            *copy = h;
+    }
+    c.take(item.material_states, materials);
+    if (item.material_lights) {
+        const ZrLightParams *const *from = item.material_lights;
+        c.take(item.material_lights, materials);
+        for (uint32_t i = 0; i < materials; i++) {
+            const ZrLightParams *lights = from[i];
+            c.take(lights, 1);
+            if (c.memory)
+                const_cast<const ZrLightParams **>(item.material_lights)[i] = lights;
+        }
+    }
+    c.take(item.material_multiply, materials * size_t{4});
+    c.take(item.material_programs, materials);
+    c.take(item.material_scroll, materials * size_t{4});
+    c.take(item.alpha_fade, 7);
+    c.take(item.plane_drop, 8);
+    c.take(item.facing_drop, 8);
+    if (item.break_up) {
+        ZrBreakUp b = *item.break_up;
+        const uint32_t runs =
+            item.model && item.block < item.model->blocks.size() ? item.model->blocks[item.block].info.run_count : 0;
+        ZrBreakUp *copy = c.own(item.break_up);
+        c.take(b.run_counts, runs);
+        if (copy)
+            *copy = b;
+    }
+    c.take(item.screen_sample, 1);
+}
+
+void queue_item(ZrFrame *f, const ZrDrawItem &item, const float *sphere) {
+    ItemCopy copy = {nullptr, zr_queue::aligned(sizeof(QueuedItem))};
+    ZrDrawItem counted = item;
+    copy_item(copy, counted);
+    copy.take(sphere, 4);
+    uint8_t *memory = static_cast<uint8_t *>(zr_queue::open(copy.at, [](void *m) {
+        const QueuedItem &q = *static_cast<const QueuedItem *>(m);
+        if (q.sphere)
+            zr_scene_shadow_draw(q.frame, &q.item, q.sphere);
+        else
+            zr_scene_draw(q.frame, &q.item, 1);
+    }));
+    QueuedItem *q = new (memory) QueuedItem{f, sphere, item};
+    copy = {memory, zr_queue::aligned(sizeof(QueuedItem))};
+    copy_item(copy, q->item);
+    copy.take(q->sphere, 4);
+    zr_queue::close(4);
+}
+
+} // namespace
+
 void zr_scene_begin_view(ZrFrame *f, const ZrViewParams *view) {
+    if (zr_queue::takes()) {
+        caller_scene(f);
+        return zr_queue::add([=](const void *const *p) { zr_scene_begin_view(f, static_cast<const ZrViewParams *>(p[0])); },
+                             {{view, sizeof(*view)}});
+    }
     zr_frame_settle(f);
     Scene *scene = scene_of(f);
     ZrSceneViewDepth depth;
@@ -6931,11 +7107,13 @@ void zr_scene_begin_view(ZrFrame *f, const ZrViewParams *view) {
 }
 
 int zr_scene_view_continues(ZrFrame *f) {
+    zr_queue::finish();
     Scene *scene = static_cast<Scene *>(zr_frame_scene_slot(f));
     return scene && scene->view_open && scene->view_continues ? 1 : 0;
 }
 
 void zr_scene_frame_records(ZrFrame *f, std::vector<ZrSceneItemRecord> &out) {
+    zr_queue::finish();
     zr_frame_settle(f);
     Scene *scene = static_cast<Scene *>(zr_frame_scene_slot(f));
     if (scene)
@@ -6945,6 +7123,11 @@ void zr_scene_frame_records(ZrFrame *f, std::vector<ZrSceneItemRecord> &out) {
 }
 
 void zr_scene_draw(ZrFrame *f, const ZrDrawItem *items, int count) {
+    if (zr_queue::takes()) {
+        for (int i = 0; i < count; i++)
+            queue_item(f, items[i], nullptr);
+        return;
+    }
     /* The stage's results are defined in the console's float mode (rounding toward zero, tiny
      * values flushed). Every other mode gives other vertices, so a caller outside it is a
      * defect of the caller. One read of the control register per call, none per vertex. */
@@ -6977,6 +7160,20 @@ void zr_scene_draw(ZrFrame *f, const ZrDrawItem *items, int count) {
 }
 
 void zr_scene_end_view(ZrFrame *f) {
+    if (zr_queue::takes()) {
+        CallerScene &caller = caller_scene(f);
+        const ZrSceneStats *stats = caller.counted ? &caller.stats : nullptr;
+        zr_queue::add(
+            [=](const void *const *p) {
+                if (p[0])
+                    take_cull_stats(scene_of(f)->stats, *static_cast<const ZrSceneStats *>(p[0]));
+                zr_scene_end_view(f);
+            },
+            {{stats, sizeof(*stats)}});
+        caller.stats = ZrSceneStats{};
+        caller.counted = false;
+        return;
+    }
     zr_frame_settle(f);
     scene_of(f)->view_open = false;
     /* Release uncompressed twin bytes of texture sets once all images are materialized, or after
@@ -7000,11 +7197,14 @@ void zr_scene_end_view(ZrFrame *f) {
 }
 
 void zr_scene_stats(ZrFrame *f, ZrSceneStats *out) {
+    zr_queue::finish();
     zr_frame_settle(f);
     *out = scene_of(f)->stats;
 }
 
 void zr_scene_note_culled(ZrFrame *f, uint32_t models, uint32_t blocks) {
+    if (zr_queue::takes())
+        return zr_queue::add([=](const void *const *) { zr_scene_note_culled(f, models, blocks); });
     if (!f || (models == 0 && blocks == 0))
         return;
     ZrSceneStats &stats = scene_of(f)->stats;
@@ -7013,13 +7213,18 @@ void zr_scene_note_culled(ZrFrame *f, uint32_t models, uint32_t blocks) {
 }
 
 uint32_t zr_scene_add_light_set(ZrFrame *f, const ZrSceneLightSet *set) {
-    std::vector<ZrSceneLightSet> &sets = scene_of(f)->light_sets;
+    /* Queued, the caller has its number from a list of its own, which is the scene's. */
+    const bool queued = zr_queue::takes();
+    std::vector<ZrSceneLightSet> &sets = queued ? caller_scene(f).light_sets : scene_of(f)->light_sets;
     for (size_t i = 0; i < sets.size(); i++)
         if (std::memcmp(&sets[i], set, sizeof(*set)) == 0)
             return static_cast<uint32_t>(i + 1);
     if (sets.size() >= ZR_SCENE_LIGHT_SET_LIMIT)
         return 0;
     sets.push_back(*set);
+    if (queued)
+        zr_queue::add([=](const void *const *p) { zr_scene_add_light_set(f, static_cast<const ZrSceneLightSet *>(p[0])); },
+                      {{set, sizeof(*set)}});
     return static_cast<uint32_t>(sets.size());
 }
 
@@ -7044,7 +7249,14 @@ int zr_scene_sphere_in_view(const ZrViewCamera *camera, const float sphere[4]) {
 
 int zr_scene_cull_block(ZrFrame *f, const ZrViewCamera *camera, const ZrCullBlock *block) {
     int drawn;
-    ZrSceneStats *stats = f ? &scene_of(f)->stats : nullptr;
+    ZrSceneStats *stats = nullptr;
+    if (f && zr_queue::takes()) {
+        CallerScene &caller = caller_scene(f);
+        stats = &caller.stats;
+        caller.counted = true;
+    } else if (f) {
+        stats = &scene_of(f)->stats;
+    }
     const uint32_t reasons = block->caller & ZR_CULL_REASONS;
     if (camera->flags & ZR_VIEW_CAMERA_DRAW_ALL) {
         drawn = 1;
@@ -8158,6 +8370,7 @@ const char *stage_name(int stage) {
 } // namespace
 
 int zr_scene_set_vertex_stage(ZrContext *c, int stage, int compare_native) {
+    zr_queue::finish();
     zr_vstage::Context *vc = c ? zr_frame_vstage_context(c) : nullptr;
     if (!vc)
         return ZR_VERTEX_STAGE_PRECISE;
@@ -8210,6 +8423,7 @@ int zr_scene_vertex_stage(ZrContext *c) {
 }
 
 int zr_scene_set_lighting(ZrContext *c, int mode) {
+    zr_queue::finish();
     if (!c)
         return ZR_LIGHTING_VERTEX;
     int use = mode == ZR_LIGHTING_PIXEL ? ZR_LIGHTING_PIXEL : ZR_LIGHTING_VERTEX;
@@ -8255,6 +8469,7 @@ int zr_scene_anisotropy(ZrContext *c) {
 /* ---- Shadows ---- */
 
 int zr_scene_set_shadows(ZrContext *c, int mode) {
+    zr_queue::finish();
     if (!c)
         return ZR_SHADOWS_ORIGINAL;
     int use = mode == ZR_SHADOWS_DYNAMIC ? ZR_SHADOWS_DYNAMIC : ZR_SHADOWS_ORIGINAL;
@@ -8501,6 +8716,7 @@ const int kShadowWideFrames = 600;
 } // namespace
 
 int zr_scene_shadow_begin(ZrFrame *f, const ZrViewCamera *camera, uint32_t light_set, const float direction[3]) {
+    zr_queue::finish();
     zr_frame_settle(f);
     Scene &scene = *scene_of(f);
     Scene::ShadowPass &sp = scene.shadow;
@@ -8777,6 +8993,11 @@ void sphere_hold_box(float sphere[4], const Block &block, const float *m) {
 } // namespace
 
 void zr_scene_shadow_draw(ZrFrame *f, const ZrDrawItem *item, const float sphere[4]) {
+    if (zr_queue::takes()) {
+        if (item && sphere)
+            queue_item(f, *item, sphere);
+        return;
+    }
     zr_frame_settle(f);
     Scene &scene = *scene_of(f);
     Scene::ShadowPass &sp = scene.shadow;
@@ -9332,6 +9553,8 @@ void choose_windows(const Scene &scene, const Scene::ShadowPass &sp, zr_shadow::
 } // namespace
 
 void zr_scene_shadow_end(ZrFrame *f) {
+    if (zr_queue::takes())
+        return zr_queue::add([=](const void *const *) { zr_scene_shadow_end(f); });
     zr_frame_settle(f);
     Scene &scene = *scene_of(f);
     Scene::ShadowPass &sp = scene.shadow;

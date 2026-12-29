@@ -83,7 +83,8 @@ void zr_effect_previous_quad(const ZrViewParams *previous, const float place[16]
                              uint32_t flags, ZrGpuMotion out[4]);
 void zr_effect_previous_strip(const ZrViewParams *previous, const ZrEffectVertex *points, int count, ZrGpuMotion *out);
 
-/* Draws a quad into the frame. Returns 1 when drawn, 0 when dropped. */
+/* Draws a quad into the frame. Returns 1 when drawn, 0 when dropped. A queued call (zr_context_set_draw_thread) is
+ * projected later: it returns 1 here, and 0 for a strip. */
 int zr_effect_quad(ZrFrame *f, const ZrViewParams *view, const float place[16], const ZrEffectVertex corners[4],
                    uint32_t flags, const ZrState *state);
 /* Draws a strip of count points into the frame. Returns the number of points outside. */
