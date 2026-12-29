@@ -286,6 +286,7 @@ void play_log_pause(PlayLog *p, const char *why) {
     if (!p->on || !zcfg_get_bool(p->on))
         return;
     write_summary(p);
+    begin_period(p); /* a second pause can begin before the next turn: this one's play is written */
     zlog_write(p->log, ZLOG_INFO, "%s", why);
 }
 
