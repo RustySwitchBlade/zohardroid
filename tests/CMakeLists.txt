@@ -1676,6 +1676,13 @@ target_include_directories(test_zdbg_pick PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
 add_test(NAME test_zdbg_pick_default COMMAND test_zdbg_pick ${CMAKE_CURRENT_BINARY_DIR} default)
 set_tests_properties(test_zdbg_pick_default PROPERTIES SKIP_RETURN_CODE 77 LABELS gpu)
 
+# The achievements' notices at every size and on several shapes of window: all inside the picture.
+add_executable(test_zdbg_popups test_zdbg_popups.cpp)
+target_link_libraries(test_zdbg_popups PRIVATE zohar_base zohar_warnings)
+target_include_directories(test_zdbg_popups PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+add_test(NAME test_zdbg_popups COMMAND test_zdbg_popups ${PROJECT_SOURCE_DIR}/app/ui/fonts)
+set_tests_properties(test_zdbg_popups PROPERTIES SKIP_RETURN_CODE 77 LABELS gpu)
+
 # The render thread as a session uses it: turns with a main thread, overlay, resize, read-back.
 add_executable(test_zr_render_thread test_zr_render_thread.cpp)
 target_link_libraries(test_zr_render_thread PRIVATE zohar_base zohar_warnings)

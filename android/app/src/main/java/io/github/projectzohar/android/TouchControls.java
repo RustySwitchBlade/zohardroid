@@ -106,7 +106,7 @@ public final class TouchControls extends View {
     private boolean mFigures; // the game runs: its figures have come
     private ValueAnimator mFade;
     private final Runnable mFadeOut = this::fadeOut;
-    private float mDownX, mDownY, mLastY;
+    private float mDownX, mDownY, mLastX, mLastY;
 
     // The monitor: the last second's figures, and whether it shows all of them or the pictures a second only.
     private float mFps, mGpuMs;
@@ -196,13 +196,20 @@ public final class TouchControls extends View {
         mFade.start();
     }
 
+    /** Ends what a finger does on the settings, with the mouse's button let go. */
+    private void dropFinger() {
+        if (mFinger == FINGER_DRAG)
+            ZoharPadBridge.pointerButton(false, mLastX, mLastY);
+        mFinger = FINGER_NONE;
+    }
+
     /** The program's settings over the game are open (true) or closed. */
     public void setMenuOpen(boolean open) {
         if (mMenuOpen == open)
             return;
         mMenuOpen = open;
         releaseAll();
-        mFinger = FINGER_NONE;
+        dropFinger();
         wake();
         invalidate();
     }
@@ -463,7 +470,7 @@ public final class TouchControls extends View {
         if (mEditing)
             return;
         releaseAll();
-        mFinger = FINGER_NONE;
+        dropFinger();
         mEditing = true;
         mEditDone = done;
         mSelected = null;
@@ -922,14 +929,24 @@ public final class TouchControls extends View {
         c.held = now;
     }
 
-    /** How far a finger goes for a whole push. A stick that came to the finger can have less room than that to the edge. */
-    private float travel(Control c, float room) {
-        return c.away ? Math.max(1.5f * mUnit, Math.min(c.r, room * 0.9f)) : c.r;
+    /**
+     * How far a finger goes for a whole push toward (x, y). A stick that came to the finger can have less room than its
+     * reach to the edge of the screen on that way.
+     */
+    private float travel(Control c, float x, float y) {
+        final float far = (float) Math.hypot(x - c.cx, y - c.cy);
+        if (!c.away || far <= 0f)
+            return c.r;
+        float room = Float.MAX_VALUE;
+        if (x != c.cx)
+            room = (x < c.cx ? c.cx : getWidth() - c.cx) * far / Math.abs(x - c.cx);
+        if (y != c.cy)
+            room = Math.min(room, (y < c.cy ? c.cy : getHeight() - c.cy) * far / Math.abs(y - c.cy));
+        return Math.max(1.5f * mUnit, Math.min(c.r, room * 0.9f));
     }
 
     private void move(Control c, float x, float y) {
-        final float dx = (x - c.cx) / travel(c, x < c.cx ? c.cx : getWidth() - c.cx);
-        final float dy = (y - c.cy) / travel(c, y < c.cy ? c.cy : getHeight() - c.cy);
+        final float reach = travel(c, x, y), dx = (x - c.cx) / reach, dy = (y - c.cy) / reach;
         if (c.kind == KIND_STICK) {
             final float length = (float) Math.hypot(dx, dy);
             final float scale = length > 1f ? 1f / length : 1f;
@@ -1013,7 +1030,7 @@ public final class TouchControls extends View {
         switch (action) {
         case MotionEvent.ACTION_DOWN:
             mFinger = FINGER_DOWN;
-            mDownX = x;
+            mDownX = mLastX = x;
             mDownY = mLastY = y;
             ZoharPadBridge.pointerMove(x, y);
             break;
@@ -1034,7 +1051,9 @@ public final class TouchControls extends View {
                 mLastY = y;
             } else if (mFinger == FINGER_DRAG) {
                 ZoharPadBridge.pointerMove(x, y);
+                mLastY = y;
             }
+            mLastX = x;
             break;
         case MotionEvent.ACTION_UP:
             if (mFinger == FINGER_DOWN) {

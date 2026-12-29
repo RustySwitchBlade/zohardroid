@@ -970,6 +970,22 @@ void set_overlay(Session *s) {
     }
 }
 
+/* The gamepad on the screen makes way for the settings while they are open, and leaves the touches beside its controls
+ * to the panels. */
+void tell_touch_controls(Session *s) {
+    static bool menu_shown = false, panels_shown = false;
+    const bool menu_open = game_menu_is_open(s->menu);
+    if (menu_open != menu_shown) {
+        menu_shown = menu_open;
+        zp_touch_controls_menu(menu_open);
+    }
+    const bool panels = s->overlay && zdbg_overlay_active(s->overlay);
+    if (panels != panels_shown) {
+        panels_shown = panels;
+        zp_touch_controls_panels(panels);
+    }
+}
+
 /* While the game is paused (the Speed panel, its keys or a speed action), the game's threads wait
  * here between two logic frames. The window keeps showing the last picture with the overlay, which
  * stays usable. Events, the requests that resume or step the game and the settings are taken
@@ -998,6 +1014,7 @@ bool hold_while_paused(Session *s) {
             zi_set_blocked(s->no_input || input_taken(s));
             set_picture_rect(s);
             game_menu_turn(s->menu);
+            tell_touch_controls(s);
             keep_running = keep_running && !game_menu_quits(s->menu);
             set_overlay(s);
             zr_context_present_last(s->render);
@@ -1338,21 +1355,7 @@ bool service(void *user) {
     gpu_driver_turn(s->driver, zp_time_ns() - s->held_ns);
     play_log_turn(s->play_log);
     cheats_turn(s->log);
-    {
-        /* The gamepad on the screen makes way for the settings while they are open. */
-        static bool menu_shown = false;
-        const bool menu_open = game_menu_is_open(s->menu);
-        if (menu_open != menu_shown) {
-            menu_shown = menu_open;
-            zp_touch_controls_menu(menu_open);
-        }
-        static bool panels_shown = false;
-        const bool panels = s->overlay && zdbg_overlay_active(s->overlay);
-        if (panels != panels_shown) {
-            panels_shown = panels;
-            zp_touch_controls_panels(panels);
-        }
-    }
+    tell_touch_controls(s);
     debug_turn(s->debug, s->step || s->replay, s->unfocused, game_menu_is_open(s->menu));
     if (s->game_autosave)
         autosave_turn(s->game_autosave);

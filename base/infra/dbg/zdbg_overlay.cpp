@@ -1465,59 +1465,88 @@ void draw_indicators(ZdbgOverlay *o, float *edges) {
     }
 }
 
+/* A popup's card as it is laid out: its words, wrapped, and its own size. */
+struct PopupCard {
+    ImVec2 title, text;
+    float wrap, side, beside, width, height;
+};
+
+/* scale: the size of a unit in pixels. room: the widest a card may be. */
+PopupCard popup_card(const ZdbgOverlay::Popup &p, ImFont *title_font, ImFont *text_font, float scale, float room) {
+    const float pad_x = 18.0f * scale, pad_y = 13.0f * scale, between = 6.0f * scale, size = 18.0f * scale;
+    PopupCard c;
+    const auto measure = [&] {
+        c.title = title_font->CalcTextSizeA(size, FLT_MAX, c.wrap, p.title.c_str());
+        c.text = text_font->CalcTextSizeA(size, FLT_MAX, c.wrap, p.text.c_str());
+        c.height = 2 * pad_y + c.title.y + (p.text.empty() ? 0.0f : between + c.text.y);
+    };
+    c.wrap = 420.0f * scale - 2 * pad_x;
+    measure();
+    /* The icon, when there is one, is as tall as the card inside its padding, with a gap beside it. */
+    c.side = p.icon.empty() ? 0.0f : c.height - 2 * pad_y;
+    c.beside = p.icon.empty() ? 0.0f : c.side + pad_x * 0.6f;
+    /* A card that would be wider than its room has more lines instead. */
+    const float words = room - 2 * pad_x - c.beside;
+    if (std::max(c.title.x, c.text.x) > words) {
+        c.wrap = std::max(80.0f * scale, words);
+        measure();
+        c.height = std::max(c.height, c.side + 2 * pad_y);
+    }
+    /* As wide as what it says, up to the widest a line wraps at. */
+    c.width = std::ceil(std::max(c.title.x, p.text.empty() ? 0.0f : c.text.x)) + 2 * pad_x + c.beside;
+    return c;
+}
+
 /* The popups, stacked from their place's edge, Orbitron over Saira. Sizes follow the picture's
- * height and the size that the player chose. */
+ * height and the size that the player chose, but all of them fit the picture. */
 void draw_popups(ZdbgOverlay *o, float *edges) {
     if (o->popups.empty())
         return;
     const ImGuiViewport *viewport = ImGui::GetMainViewport();
-    const float scale = popup_unit(o, viewport);
+    float scale = popup_unit(o, viewport);
     if (scale <= 0.0f)
         return; /* minimized */
+    ImFont *title_font = o->popup_title_font ? o->popup_title_font : ImGui::GetFont();
+    ImFont *text_font = o->popup_text_font ? o->popup_text_font : ImGui::GetFont();
+    std::vector<PopupCard> cards;
+    for (int turn = 0; turn < 4; turn++) {
+        cards.clear();
+        float all = 24.0f * scale;
+        for (const ZdbgOverlay::Popup &p : o->popups) {
+            cards.push_back(popup_card(p, title_font, text_font, scale, viewport->WorkSize.x - 48.0f * scale));
+            all += cards.back().height + 14.0f * scale;
+        }
+        if (all <= viewport->WorkSize.y || turn == 3)
+            break;
+        /* Smaller letters break into fewer lines, so that one turn is nearly always enough. */
+        scale *= std::max(0.5f, viewport->WorkSize.y / all);
+    }
     const float margin = 24.0f * scale, pad_x = 18.0f * scale, pad_y = 13.0f * scale, gap = 14.0f * scale;
-    const float widest = 420.0f * scale;
     const float title_size = 18.0f * scale, text_size = 18.0f * scale, between = 6.0f * scale;
     const int place = o->popup_place;
     const bool bottom = place >= 3;
     float edge = place_edge(viewport, edges, place, margin);
     ImDrawList *draw = ImGui::GetForegroundDrawList();
-    ImFont *title_font = o->popup_title_font ? o->popup_title_font : ImGui::GetFont();
-    ImFont *text_font = o->popup_text_font ? o->popup_text_font : ImGui::GetFont();
-    for (const ZdbgOverlay::Popup &p : o->popups) {
-        float wrap = widest - 2 * pad_x;
-        ImVec2 title = title_font->CalcTextSizeA(title_size, FLT_MAX, wrap, p.title.c_str());
-        ImVec2 text = text_font->CalcTextSizeA(text_size, FLT_MAX, wrap, p.text.c_str());
-        float height = 2 * pad_y + title.y + (p.text.empty() ? 0.0f : between + text.y);
-        /* The icon, when there is one, is as tall as the card inside its padding, with a gap beside it. */
-        const float side = p.icon.empty() ? 0.0f : height - 2 * pad_y;
-        const float beside = p.icon.empty() ? 0.0f : side + pad_x * 0.6f;
-        /* A card that would be wider than the picture has more lines instead. */
-        const float room = viewport->WorkSize.x - 2 * margin - 2 * pad_x - beside;
-        if (std::max(title.x, text.x) > room) {
-            wrap = std::max(80.0f * scale, room);
-            title = title_font->CalcTextSizeA(title_size, FLT_MAX, wrap, p.title.c_str());
-            text = text_font->CalcTextSizeA(text_size, FLT_MAX, wrap, p.text.c_str());
-            height = std::max(side + 2 * pad_y, 2 * pad_y + title.y + (p.text.empty() ? 0.0f : between + text.y));
-        }
-        /* As wide as what it says, up to the widest a line wraps at. */
-        const float width = std::ceil(std::max(title.x, p.text.empty() ? 0.0f : text.x)) + 2 * pad_x + beside;
-        const float x = column_left(viewport, place, width, margin);
-        const float top = bottom ? edge - height : edge;
+    for (size_t i = 0; i < o->popups.size(); i++) {
+        const ZdbgOverlay::Popup &p = o->popups[i];
+        const PopupCard &c = cards[i];
+        const float x = column_left(viewport, place, c.width, margin);
+        const float top = bottom ? edge - c.height : edge;
         const auto colour = [&p](int r, int g, int b, int a) {
             return IM_COL32(r, g, b, static_cast<int>(a * p.alpha));
         };
-        const ImVec2 low(x, top), high(x + width, top + height);
+        const ImVec2 low(x, top), high(x + c.width, top + c.height);
         draw_box(draw, low, high, scale, p.alpha);
         if (!p.icon.empty())
-            draw_icon(draw, icon_texture(o, p.icon), ImVec2(low.x + pad_x, low.y + pad_y), side, p.alpha);
-        const ImVec2 at(low.x + pad_x + beside, low.y + pad_y);
+            draw_icon(draw, icon_texture(o, p.icon), ImVec2(low.x + pad_x, low.y + pad_y), c.side, p.alpha);
+        const ImVec2 at(low.x + pad_x + c.beside, low.y + pad_y);
         draw->AddText(title_font, title_size, ImVec2(at.x, at.y + 2.0f * scale), colour(5, 8, 20, 255),
-                      p.title.c_str(), nullptr, wrap);
-        draw->AddText(title_font, title_size, at, colour(255, 255, 255, 255), p.title.c_str(), nullptr, wrap);
+                      p.title.c_str(), nullptr, c.wrap);
+        draw->AddText(title_font, title_size, at, colour(255, 255, 255, 255), p.title.c_str(), nullptr, c.wrap);
         if (!p.text.empty())
-            draw->AddText(text_font, text_size, ImVec2(at.x, at.y + title.y + between), colour(150, 166, 236, 255),
-                          p.text.c_str(), nullptr, wrap);
-        edge = bottom ? top - gap : top + height + gap;
+            draw->AddText(text_font, text_size, ImVec2(at.x, at.y + c.title.y + between), colour(150, 166, 236, 255),
+                          p.text.c_str(), nullptr, c.wrap);
+        edge = bottom ? top - gap : top + c.height + gap;
     }
     edges[place] = edge;
 }
