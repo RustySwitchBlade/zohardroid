@@ -518,16 +518,10 @@ class RowJobs {
             return;
         }
         /* A sleeping helper is called when a few rows wait for it, and once: the call takes this thread as long as half a
-         * row, and a fifth of its time went into them when each row made one. What nobody takes is computed here. */
-        const int called = called_.load(std::memory_order_relaxed);
-        if (asleep_.load(std::memory_order_seq_cst) > called &&
-            queued_ - taken_.load(std::memory_order_seq_cst) >= kWorthACall * static_cast<uint32_t>(called + 1)) {
-            {
-                std::lock_guard<std::mutex> lock(mutex_);
-                called_.fetch_add(1, std::memory_order_relaxed);
-            }
-            wake_.notify_one();
-        }
+         * row, and a fifth of its time went into them when each row made one. It calls the other one itself (helper). What
+         * nobody takes is computed here. */
+        if (called_.load(std::memory_order_relaxed) == 0)
+            call_helper();
         /* What is done and next in the order is drawn, so that its room is free again and still in the cache. */
         while (queued_ - drawn_ > kJobs / 2 && jobs_[drawn_ % kJobs].done.load(std::memory_order_acquire))
             draw_first();
@@ -547,6 +541,20 @@ class RowJobs {
     }
 
   private:
+    /* Calls a helper where one sleeps that nobody called yet, and enough rows wait for it. */
+    void call_helper() {
+        const int called = called_.load(std::memory_order_relaxed);
+        if (asleep_.load(std::memory_order_seq_cst) <= called ||
+            ready_.load(std::memory_order_seq_cst) - taken_.load(std::memory_order_seq_cst) <
+                kWorthACall * static_cast<uint32_t>(called + 1))
+            return;
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            called_.fetch_add(1, std::memory_order_relaxed);
+        }
+        wake_.notify_one();
+    }
+
     static void note_result(const RowJob &job) {
         const bool second_strip = job.two_strips || job.run->reflect || job.run->six_second;
         if (job.expected)
@@ -680,6 +688,8 @@ class RowJobs {
             asleep_.fetch_sub(1, std::memory_order_seq_cst);
             if (called_.load(std::memory_order_relaxed) > 0)
                 called_.fetch_sub(1, std::memory_order_relaxed);
+            lock.unlock();
+            call_helper();
         }
     }
 

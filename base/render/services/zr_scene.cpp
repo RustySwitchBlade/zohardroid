@@ -4548,7 +4548,7 @@ template <typename Sink> void prepare_inputs(const Scene &scene, const ZrDrawIte
     if (item.projection)
         w.value(item.projection->kind);
     if (const ZrHighlightParams *h = item.highlight) {
-        w.value(h->scale);
+        /* Not the scale: it moves with the view, and draw_item puts it in (run_input). */
         w.value(h->reflection_alpha);
         const uint8_t states = (h->highlight_state ? 1u : 0u) | (h->reflection_state ? 2u : 0u);
         w.value(states);
@@ -4807,7 +4807,6 @@ void prepare_item(const Scene &scene, const ZrDrawItem &item, PreparedItem &p) {
     finish_state(state, fog_color, scene.view, untextured, item.flags);
 
     const ZrHighlightParams *extra = item.highlight;
-    const float highlight_scale = extra ? extra->scale : 1.0f;
 
     /* The images of the set are looked up only when a strip of the block samples them: the
      * texture of a textured pass, or the reflection. The drop shadow and the silhouette draw
@@ -4938,7 +4937,7 @@ void prepare_item(const Scene &scene, const ZrDrawItem &item, PreparedItem &p) {
         in.material_color[3] = material.alpha_scale * item.transparency * multiply[3];
         for (int k = 0; k < 3; k++) {
             in.specular_color[k] = material.specular[k];
-            in.specular[k] = material.specular[k] * highlight_scale;
+            in.specular[k] = material.specular[k]; /* times the highlight's scale: run_input */
         }
         /* The highlight is squared k + 1 times, with k the exponent of the material. */
         float exponent = material.specular_exponent;
@@ -5477,6 +5476,7 @@ void kept_inputs(const ZrDrawItem &item, const StageInput &in, bool skinned, flo
     if (bones)
         w.bytes(item.bone_matrices, bones * 16 * sizeof(float));
     w.value(shape_weight);
+    w.value(item.highlight ? item.highlight->scale : 1.0f);
     if (in.lights)
         w.value(*in.lights);
     w.value(*in.view);
@@ -5718,6 +5718,7 @@ void draw_item(ZrFrame *f, Scene &scene, const ZrDrawItem &item) {
      * arrays. A run on the card whose material is that of the run before reads none of them, so they
      * are put in where something reads them, and in_run names the run whose fields it holds. */
     const PreparedRun *in_run = nullptr;
+    const float highlight_scale = item.highlight ? item.highlight->scale : 1.0f;
     auto run_input = [&](const PreparedRun &q) {
         if (in_run == &q)
             return;
@@ -5742,7 +5743,9 @@ void draw_item(ZrFrame *f, Scene &scene, const ZrDrawItem &item) {
         in.v_offset = q.map[3];
         std::memcpy(in.multiply_color, q.multiply_color, sizeof(in.multiply_color));
         std::memcpy(in.material_color, q.material_color, sizeof(in.material_color));
-        std::memcpy(in.specular, q.specular, sizeof(in.specular));
+        /* A routine of the six-light program has its factor as it is. */
+        for (int k = 0; k < 3; k++)
+            in.specular[k] = q.six_program == ZR_MATERIAL_PROGRAM_LIGHT ? q.specular[k] * highlight_scale : q.specular[k];
         std::memcpy(in.specular_color, q.specular_color, sizeof(in.specular_color));
         in.squarings = q.squarings;
         in.positions = q.positions;
@@ -6947,7 +6950,10 @@ void zr_scene_draw(ZrFrame *f, const ZrDrawItem *items, int count) {
             zlog_write(log_channel(), ZLOG_ERROR, "zr_scene_draw outside a view: the items are not drawn");
         return;
     }
-    auto start = std::chrono::steady_clock::now();
+    /* A game calls this for every block of its models, and two looks at the clock each time are a part of a phone's
+     * picture: only for who looks at the figures. */
+    const bool timed = scene->debug_stats;
+    const auto start = timed ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point();
     for (int i = 0; i < count; i++)
         draw_item(f, *scene, items[i]);
     if (scene->card_mode != ZR_VERTEX_STAGE_PRECISE) {
@@ -6960,8 +6966,9 @@ void zr_scene_draw(ZrFrame *f, const ZrDrawItem *items, int count) {
                  cf->runs.size() + cf->groups.size() + cf->bone_lists.size() + cf->bones.size()) *
                 4ull;
     }
-    scene->stats.cpu_microseconds += static_cast<uint64_t>(
-        std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - start).count());
+    if (timed)
+        scene->stats.cpu_microseconds += static_cast<uint64_t>(
+            std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - start).count());
 }
 
 void zr_scene_end_view(ZrFrame *f) {
