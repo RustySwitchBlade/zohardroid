@@ -131,6 +131,7 @@ struct Part {
 struct State {
     Part parts[ZP_PERF_PARTS];
     std::atomic<uint64_t> period{0};
+    std::atomic<uint64_t> beside{0}; /* zp_perf_hint_beside */
     std::atomic<uint64_t> graphics{0}, graphics_at{0};
     std::atomic<bool> resumed{true};
 
@@ -461,7 +462,9 @@ void zp_perf_hint_end(ZpPerfPart part) {
     if (begun == 0 || s.period.load(std::memory_order_relaxed) == 0)
         return;
     const uint64_t taken = zp_time_ns() - begun;
-    const uint64_t work = taken - std::min(taken, p.waited.load(std::memory_order_relaxed));
+    uint64_t work = taken - std::min(taken, p.waited.load(std::memory_order_relaxed));
+    if (part == ZP_PERF_GAME)
+        work = std::max(work, s.beside.exchange(0, std::memory_order_relaxed));
     if (options().log)
         if (const int core = sched_getcpu(); core >= 0 && core < kMostCores)
             p.cores[core].fetch_add(1, std::memory_order_relaxed);
@@ -477,6 +480,11 @@ void zp_perf_hint_end(ZpPerfPart part) {
         }
     }
     s.wake.notify_one();
+}
+
+void zp_perf_hint_beside(uint64_t ns) {
+    if (wants_times())
+        state().beside.store(ns, std::memory_order_relaxed);
 }
 
 void zp_perf_hint_forget(void) {

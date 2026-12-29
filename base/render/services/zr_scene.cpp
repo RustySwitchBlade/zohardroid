@@ -6945,6 +6945,20 @@ void take_cull_stats(ZrSceneStats &to, const ZrSceneStats &from) {
         to.cull_kept_by_test[i] += from.cull_kept_by_test[i];
 }
 
+} // namespace
+
+void zr_scene_hand_over_counts(ZrFrame *f) {
+    CallerScene &caller = caller_scene(f);
+    if (!caller.counted)
+        return;
+    zr_queue::add([=](const void *const *p) { take_cull_stats(scene_of(f)->stats, *static_cast<const ZrSceneStats *>(p[0])); },
+                  {{&caller.stats, sizeof(caller.stats)}});
+    caller.counted = false;
+    caller.stats = ZrSceneStats{};
+}
+
+namespace {
+
 /* A draw item in the queue with everything it points to, and the sphere of a shadow's caster. */
 struct QueuedItem {
     ZrFrame *frame;
@@ -7113,7 +7127,6 @@ int zr_scene_view_continues(ZrFrame *f) {
 }
 
 void zr_scene_frame_records(ZrFrame *f, std::vector<ZrSceneItemRecord> &out) {
-    zr_queue::finish();
     zr_frame_settle(f);
     Scene *scene = static_cast<Scene *>(zr_frame_scene_slot(f));
     if (scene)
@@ -7161,18 +7174,7 @@ void zr_scene_draw(ZrFrame *f, const ZrDrawItem *items, int count) {
 
 void zr_scene_end_view(ZrFrame *f) {
     if (zr_queue::takes()) {
-        CallerScene &caller = caller_scene(f);
-        const ZrSceneStats *stats = caller.counted ? &caller.stats : nullptr;
-        zr_queue::add(
-            [=](const void *const *p) {
-                if (p[0])
-                    take_cull_stats(scene_of(f)->stats, *static_cast<const ZrSceneStats *>(p[0]));
-                zr_scene_end_view(f);
-            },
-            {{stats, sizeof(*stats)}});
-        caller.stats = ZrSceneStats{};
-        caller.counted = false;
-        return;
+        return zr_queue::add([=](const void *const *) { zr_scene_end_view(f); });
     }
     zr_frame_settle(f);
     scene_of(f)->view_open = false;
@@ -7203,10 +7205,12 @@ void zr_scene_stats(ZrFrame *f, ZrSceneStats *out) {
 }
 
 void zr_scene_note_culled(ZrFrame *f, uint32_t models, uint32_t blocks) {
-    if (zr_queue::takes())
-        return zr_queue::add([=](const void *const *) { zr_scene_note_culled(f, models, blocks); });
     if (!f || (models == 0 && blocks == 0))
         return;
+    if (zr_queue::takes()) {
+        caller_scene(f);
+        return zr_queue::add([=](const void *const *) { zr_scene_note_culled(f, models, blocks); });
+    }
     ZrSceneStats &stats = scene_of(f)->stats;
     stats.models_culled_by_caller += models;
     stats.blocks_culled_by_caller += blocks;

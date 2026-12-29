@@ -28,7 +28,7 @@ constexpr size_t kChunk = 256 * 1024;
 constexpr size_t kEnd = aligned(sizeof(Header)) + aligned(sizeof(Chunk));
 constexpr uint32_t kWorthACall = 48; /* the weight of the calls that a sleeping thread is woken for */
 
-thread_local bool t_queue_thread = false;
+thread_local bool t_queue_thread = false, t_never_waits = false;
 std::atomic<bool> g_on{false};
 
 class Queue {
@@ -93,7 +93,16 @@ class Queue {
 
     /* On the queue's thread, after a frame's hand-over. */
     void frame_done() {
+        const uint64_t now = zp_time_ns();
+        worked_ += now - work_from_;
+        zp_perf_hint_beside(worked_ - std::min(worked_, waited_));
+        worked_ = waited_ = 0;
+        work_from_ = now;
         count(frames_);
+    }
+
+    void waited(uint64_t ns) {
+        waited_ += ns;
     }
 
   private:
@@ -192,11 +201,13 @@ class Queue {
         zp_perf_hint_thread(ZP_PERF_GAME);
         zrt_float_mode_enter();
         zrt_float_trap_enter();
+        work_from_ = zp_time_ns();
         for (;;) {
             while (left()) {
                 run_next();
                 count(calls_);
             }
+            worked_ += zp_time_ns() - work_from_;
             std::unique_lock<std::mutex> lock(mutex_);
             asleep_.store(true, std::memory_order_seq_cst);
             wake_.wait(lock, [&] { return called_.load(std::memory_order_relaxed) || stop_; });
@@ -204,6 +215,8 @@ class Queue {
             called_.store(false, std::memory_order_relaxed);
             if (stop_ && !left())
                 return;
+            lock.unlock();
+            work_from_ = zp_time_ns();
         }
     }
 
@@ -215,6 +228,7 @@ class Queue {
     /* Of the queue's thread. */
     Chunk read_;
     size_t read_at_ = 0;
+    uint64_t worked_ = 0, waited_ = 0, work_from_ = 0; /* ns, for the present picture (zp_perf_hint_beside) */
 
     std::atomic<uint64_t> added_{0};
     Count calls_, frames_;
@@ -226,10 +240,11 @@ class Queue {
     std::thread thread_;
 };
 
-/* Never destroyed: a game's threads are left where they stand when a session ends. */
+/* One for each session, never destroyed: a game's threads are left where they stand when a session ends, and what they
+ * may have begun to queue then is nothing that the next session carries out. */
+std::atomic<Queue *> g_queue{nullptr};
 Queue &queue() {
-    static Queue &one = *new Queue;
-    return one;
+    return *g_queue.load(std::memory_order_acquire);
 }
 
 uint64_t g_scene_logic = 0; /* of the queue's thread */
@@ -253,8 +268,16 @@ void close(uint32_t weight) {
 }
 
 void finish() {
-    if (g_on.load(std::memory_order_acquire) && !t_queue_thread)
+    if (g_on.load(std::memory_order_acquire) && !t_queue_thread && !t_never_waits)
         queue().finish();
+}
+
+void never_waits() {
+    t_never_waits = true;
+}
+
+void waited(uint64_t ns) {
+    queue().waited(ns);
 }
 
 void handed_over() {
@@ -266,8 +289,10 @@ void frame_done() {
 }
 
 void start() {
-    if (!g_on.load(std::memory_order_acquire))
-        queue().start();
+    if (g_on.load(std::memory_order_acquire))
+        return;
+    g_queue.store(new Queue, std::memory_order_release);
+    queue().start();
 }
 
 void stop() {

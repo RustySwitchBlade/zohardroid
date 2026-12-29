@@ -119,5 +119,7 @@ void zr_scene_frame_records(ZrFrame *f, std::vector<ZrSceneItemRecord> &out);
 /* Defined in zr_scene.cpp: counts a 2D draw that writes the game target's depth after a scene
  * draw (ZrSceneStats.depth_writes_after_scene). */
 void zr_scene_note_depth_write_after_scene(ZrFrame *f);
+/* zr_scene.cpp: queues what the caller counted for the frame (zr_scene_cull_block), before its zr_frame_submit is queued. */
+void zr_scene_hand_over_counts(ZrFrame *f);
 
 #endif

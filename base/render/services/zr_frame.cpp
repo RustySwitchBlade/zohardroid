@@ -34,7 +34,6 @@
 #include <functional>
 #include <memory>
 #include <mutex>
-#include <optional>
 #include <thread>
 #include <utility>
 #include <vector>
@@ -4290,6 +4289,7 @@ void ZrContext::shadow_passes(ZrFrame *frame) {
 }
 
 void ZrContext::run() {
+    zr_queue::never_waits();
     for (;;) {
         ZrFrame *frame;
         {
@@ -5382,6 +5382,7 @@ void zr_frame_set_scene_slot(ZrFrame *f, void *data, void (*destroy)(void *)) {
 
 void zr_frame_submit(ZrFrame *frame) {
     if (zr_queue::takes()) {
+        zr_scene_hand_over_counts(frame);
         frame->context->called.fetch_add(1);
         zr_queue::add([=](const void *const *) {
             zr_frame_submit(frame);
@@ -5415,11 +5416,15 @@ void zr_frame_submit(ZrFrame *frame) {
      * is handed over. The game builds frame N+1 while the render thread executes frame N and
      * never runs further ahead, so a picture is shown no later than without the thread. */
     {
-        /* The queue's thread waits beside the game's work, not inside it. */
-        std::optional<ZpPerfWait> wait;
-        if (!zr_queue::on_thread())
-            wait.emplace();
-        c->queue_changed.wait(lock, [&] { return c->queue.empty() && !c->busy; });
+        const auto free = [&] { return c->queue.empty() && !c->busy; };
+        if (zr_queue::on_thread()) {
+            const uint64_t begun = zp_time_ns();
+            c->queue_changed.wait(lock, free);
+            zr_queue::waited(zp_time_ns() - begun);
+        } else {
+            ZpPerfWait wait;
+            c->queue_changed.wait(lock, free);
+        }
     }
     c->queue.push_back(frame);
     lock.unlock();

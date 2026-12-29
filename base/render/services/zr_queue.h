@@ -74,8 +74,11 @@ template <typename F> void add(const F &call, std::initializer_list<Part> parts 
     close(weight);
 }
 
-/* Waits until every call queued so far was carried out. Returns at once with the queue off, and on its own thread. */
+/* Waits until every call queued so far was carried out. Returns at once with the queue off, and on a thread that the
+ * calls themselves wait for: the queue's own, and the render thread (never_waits). */
 void finish();
+/* The calling thread, the render thread, is one that queued calls wait for. */
+void never_waits();
 
 /* After the call that hands a frame over was queued: waits for the hand-over before it, so that the game is never more
  * than one picture ahead of the queue. */
@@ -83,6 +86,8 @@ void handed_over();
 
 /* On the queue's thread, after it handed a frame over. */
 void frame_done();
+/* On the queue's thread: it waited this long for the render thread, which is no work of its own. */
+void waited(uint64_t ns);
 
 /* Starts and ends the thread. Not from a cooperative thread. */
 void start();

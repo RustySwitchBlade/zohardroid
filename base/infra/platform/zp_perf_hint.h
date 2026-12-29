@@ -31,6 +31,9 @@ void zp_perf_hint_period(uint64_t period_ns);
 /* Around a part's work on one picture. An end without a begin does nothing. */
 void zp_perf_hint_begin(ZpPerfPart part);
 void zp_perf_hint_end(ZpPerfPart part);
+/* A thread that works for the game's part beside the threads that hand the work on had this much of it for a picture:
+ * the longer of the two is what the part took. */
+void zp_perf_hint_beside(uint64_t ns);
 /* The game stood still: what has been measured of the present picture counts for nothing. */
 void zp_perf_hint_forget(void);
 /* What the graphics chip took for a picture, whenever one was timed. */
@@ -47,6 +50,7 @@ inline void zp_perf_hint_thread(ZpPerfPart) {}
 inline void zp_perf_hint_period(uint64_t) {}
 inline void zp_perf_hint_begin(ZpPerfPart) {}
 inline void zp_perf_hint_end(ZpPerfPart) {}
+inline void zp_perf_hint_beside(uint64_t) {}
 inline void zp_perf_hint_forget(void) {}
 inline void zp_perf_hint_graphics(uint64_t) {}
 inline void zp_perf_hint_window(void *) {}

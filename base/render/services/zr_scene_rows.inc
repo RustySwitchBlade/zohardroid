@@ -653,10 +653,11 @@ class RowJobs {
 #endif
     }
 
-    /* Two threads beside the frame's own, where the processor has the cores. ZOHAR_ROW_WORKERS overrides the number. */
+    /* Two threads beside the frame's own, where the processor has the cores: beside it go the render thread and, with the
+     * queue (zr_queue.h), the game's. ZOHAR_ROW_WORKERS overrides the number. */
     void start_helpers() {
         const int cores = static_cast<int>(std::thread::hardware_concurrency());
-        helpers_ = std::clamp(cores - 2, 0, 2);
+        helpers_ = std::clamp(cores - (zr_queue::on_thread() ? 3 : 2), 0, 2);
         if (const char *value = std::getenv("ZOHAR_ROW_WORKERS"))
             helpers_ = std::clamp(std::atoi(value), 0, 7);
         for (int i = 0; i < helpers_; i++)
