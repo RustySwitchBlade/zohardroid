@@ -1,6 +1,8 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="app_name">Zohardroid</string>
+    <string name="slowed_saver">Battery saver is on</string>
+    <string name="slowed_hot">The phone is hot</string>
     <string name="report_title">Report a problem</string>
     <string name="report_short">Report a problem</string>
     <string name="report_about">Your report opens on GitHub in your browser, where you can check it and change it before you send it. You need a free GitHub account, and everyone can read what you post there.</string>

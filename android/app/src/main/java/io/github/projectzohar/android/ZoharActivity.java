@@ -521,7 +521,8 @@ public class ZoharActivity extends SDLActivity {
     public void perfStats(final int fpsTenths, final int cpuPercent, final int gpuHundredthsMs, final int memoryMib) {
         runOnUiThread(() -> {
             if (mTouchControls != null)
-                mTouchControls.setFigures(fpsTenths / 10f, cpuPercent, gpuHundredthsMs / 100f, memoryMib);
+                mTouchControls.setFigures(fpsTenths / 10f, cpuPercent, gpuHundredthsMs / 100f, memoryMib,
+                        DeviceInfo.slowedBy(this));
         });
     }
 

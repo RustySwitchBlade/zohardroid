@@ -116,6 +116,17 @@ final class DeviceInfo {
                 + manager.getDeviceConfigurationInfo().getGlEsVersion();
     }
 
+    /** What makes the phone slower at the moment, in the player's language: the battery saver, and heat of a degree at which
+     *  the system holds the chips back. */
+    static String[] slowedBy(Context context) {
+        final PowerManager power = (PowerManager) context.getSystemService(Context.POWER_SERVICE);
+        final boolean saver = power.isPowerSaveMode(),
+                hot = power.getCurrentThermalStatus() >= PowerManager.THERMAL_STATUS_MODERATE;
+        final String[] all = {saver ? context.getString(R.string.slowed_saver) : null,
+                hot ? context.getString(R.string.slowed_hot) : null};
+        return java.util.Arrays.stream(all).filter(java.util.Objects::nonNull).toArray(String[]::new);
+    }
+
     /** The heat and the battery, for a line of the play log. */
     static String state(Context context) {
         final StringBuilder out = new StringBuilder();

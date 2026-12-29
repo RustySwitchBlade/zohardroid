@@ -45,6 +45,7 @@ import java.util.Map;
  */
 public final class TouchControls extends View {
     private static final int CYAN = 0x8FE0FF, DEEP = 0x061026, LIT = 0x1B4C8C, GOLD = 0xE8C36A;
+    private static final float SLOWED_LINE = 3f; // the height of a line under the monitor's figures, in units
 
     private static final int KIND_BUTTON = 0, KIND_DPAD = 1, KIND_STICK = 2, KIND_TRIGGER = 3, KIND_MENU = 4, KIND_MONITOR = 5;
 
@@ -112,6 +113,8 @@ public final class TouchControls extends View {
     private float mFps, mGpuMs;
     private int mCpu, mMemory;
     private boolean mMonitorWide;
+    // What makes the whole phone slower at the moment: lines under the figures.
+    private String[] mSlowedBy = {};
     private Control mMonitor;
 
     public TouchControls(Context context, boolean preview) {
@@ -215,7 +218,12 @@ public final class TouchControls extends View {
     }
 
     /** The figures of the last second: pictures a second, the processor's percent, the card's time, memory. */
-    public void setFigures(float fps, int cpu, float gpuMs, int memory) {
+    public void setFigures(float fps, int cpu, float gpuMs, int memory, String[] slowedBy) {
+        if (slowedBy.length != mSlowedBy.length) {
+            mSlowedBy = slowedBy;
+            layoutMonitor();
+        }
+        mSlowedBy = slowedBy;
         mFps = fps;
         mCpu = cpu;
         mGpuMs = gpuMs;
@@ -239,8 +247,8 @@ public final class TouchControls extends View {
         if (mMonitor == null)
             return;
         final float u = mUnit;
-        mMonitor.w = (mMonitorWide ? 27f : 15f) * u;
-        mMonitor.h = (mMonitorWide ? 19.5f : 5.4f) * u;
+        mMonitor.w = (mMonitorWide ? 27f : mSlowedBy.length > 0 ? 20f : 15f) * u;
+        mMonitor.h = ((mMonitorWide ? 19.5f : 5.4f) + SLOWED_LINE * mSlowedBy.length) * u;
         // Beside the button for the settings, wherever the player put it: to its right, or to its left near the edge.
         final Part menu = part("menu");
         final float mx = menu != null ? menu.x : getWidth() * 0.5f, my = menu != null ? menu.y : 6.6f * u;
@@ -1397,18 +1405,29 @@ public final class TouchControls extends View {
         glow(canvas, mPath, CYAN, 0x70, u * 0.2f);
         mText.setLetterSpacing(0.06f);
         mText.setTextAlign(Paint.Align.LEFT);
+        final float figures = c.h - SLOWED_LINE * mSlowedBy.length * u; // the height of the part with the figures
+        for (int i = 0; i < mSlowedBy.length; i++) {
+            mText.setTextSize(u * 1.9f);
+            final float wide = mText.measureText(mSlowedBy[i]), room = c.w - u * 2.8f;
+            if (wide > room)
+                mText.setTextSize(u * 1.9f * room / wide);
+            mText.setColor(argb(0xF0, GOLD));
+            canvas.drawText(mSlowedBy[i], left + u * 1.6f, top + figures + SLOWED_LINE * u * (i + 0.35f)
+                    - (mText.ascent() + mText.descent()) / 2, mText);
+        }
         if (!mMonitorWide) {
             mText.setTextSize(u * 3.0f);
             mText.setColor(argb(0xE6, 0xD8F4FF));
             canvas.drawText(String.format(java.util.Locale.US, "%.0f FPS", mFps), left + u * 1.6f,
-                    c.cy - (mText.ascent() + mText.descent()) / 2, mText);
+                    top + figures / 2 - (mText.ascent() + mText.descent()) / 2, mText);
         } else {
             final String[] names = {"FPS", "CPU", "GPU", "RAM"};
             final String[] values = {String.format(java.util.Locale.US, "%.1f", mFps), mCpu + " %",
                     mGpuMs > 0 ? String.format(java.util.Locale.US, "%.1f ms", mGpuMs) : "-", mMemory + " MB"};
-            // Each bar against a full scale: 60 pictures, the whole processor, a 33 ms picture, 2 GB.
-            final float[] parts = {mFps / 60f, mCpu / 100f, mGpuMs / 33.3f, mMemory / 2048f};
-            final float row = (c.h - u * 2.2f) / 4f;
+            // Each bar against a full scale: 60 pictures, the whole processor, the time that the pictures of this second
+            // leave the graphics chip (full: it is what holds them up), 2 GB.
+            final float[] parts = {mFps / 60f, mCpu / 100f, mGpuMs * mFps / 1000f, mMemory / 2048f};
+            final float row = (figures - u * 2.2f) / 4f;
             for (int i = 0; i < 4; i++) {
                 final float y = top + u * 1.1f + row * i + row / 2;
                 mText.setTextSize(u * 2.5f);
