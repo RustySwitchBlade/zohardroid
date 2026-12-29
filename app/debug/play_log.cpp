@@ -30,6 +30,9 @@ constexpr int kLongLines = 5;
 constexpr uint64_t kStutterNs = 48000000ull;
 constexpr double kStutterTimes = 2.0;
 constexpr double kEnough = 0.4; /* the part of the time lost that makes a cause */
+/* Stutters that come so close together are a slow place and no stutters: what is usual is learned anew. Each counts 1,
+ * and every other turn takes a tenth of the count away: about every second turn is too many, every third is not. */
+constexpr double kSlowPlace = 6.0, kCrowdFades = 0.9;
 constexpr int kStutterLines = 8; /* of a period; the rest are counted */
 
 /* What can hold a picture up, each measured where it happens: running totals in milliseconds. */
@@ -96,8 +99,10 @@ struct PlayLog {
      * usual turn and what it usually spends (moving means). */
     Totals last, before;
     int turns_known = 0;
-    double usual_ms = 0, usual[kHolds] = {};
+    double usual_ms = 0, usual_processor = 0, usual[kHolds] = {};
     int stutters = 0;
+    double crowd = 0;           /* kSlowPlace */
+    bool after_stutter = false; /* the last turn was one */
 };
 
 namespace {
@@ -146,20 +151,25 @@ void append(std::string &text, const char *format, ...) {
 }
 
 /* The line of a stutter: what this turn and the one before it spent beyond the usual, and the largest of it as the cause
- * where it makes up a good part of the time lost. The times are of several threads, so that their sum can pass the turn. */
+ * where it makes up a good part of the time lost. After a stutter it is this turn alone: the one before had its own line.
+ * The times are of several threads, so that their sum can pass the turn. */
 void write_stutter(PlayLog *p, double turn_ms, const Totals &now) {
+    const Totals &from = p->after_stutter ? p->last : p->before;
+    const double turns = p->after_stutter ? 1.0 : 2.0;
     double over[kHolds];
     for (int k = 0; k < kHolds; k++)
-        over[k] = std::max(0.0, now.ms[k] - p->before.ms[k] - 2.0 * p->usual[k]);
+        over[k] = std::max(0.0, now.ms[k] - from.ms[k] - turns * p->usual[k]);
     const double lost = turn_ms - p->usual_ms, processor = now.processor_ms - p->last.processor_ms;
     /* Compiling and uploads happen inside the drawing: they come first where they are enough by themselves. */
     int most = static_cast<int>(std::max_element(over, over + kHolds) - over);
     for (const int inner : {kUploads, kShaders})
         if (over[inner] >= kEnough * lost)
             most = inner;
-    const char *cause = over[most] >= kEnough * lost ? kHoldNames[most]
-                        : processor < 0.5 * turn_ms ? "the program had to wait (the system, or a thread asleep)"
-                                                    : "the game's own work";
+    const char *cause = "the game's own work";
+    if (over[most] >= kEnough * lost)
+        cause = kHoldNames[most];
+    else if (processor - p->usual_processor < 0.5 * lost)
+        cause = "the program had to wait (the system, or a thread asleep)";
     std::string text;
     append(text, "%.0f ms, usually %.0f. Cause: ", turn_ms, p->usual_ms);
     text += cause;
@@ -167,12 +177,12 @@ void write_stutter(PlayLog *p, double turn_ms, const Totals &now) {
     for (int k = 0; k < kHolds; k++)
         append(text, "%s %s %.0f", k ? "," : "", kHoldNames[k], over[k]);
     append(text, "; processor %.0f ms", processor);
-    if (now.states != p->before.states)
-        append(text, ", %llu shaders made", static_cast<unsigned long long>(now.states - p->before.states));
-    if (now.read_bytes != p->before.read_bytes)
-        append(text, ", %.1f MB read", static_cast<double>(now.read_bytes - p->before.read_bytes) / 1e6);
-    append(text, ", %.1f MB uploaded", static_cast<double>(now.upload_bytes - p->before.upload_bytes) / 1e6);
-    if (now.sound_late != p->before.sound_late)
+    if (now.states != from.states)
+        append(text, ", %llu shaders made", static_cast<unsigned long long>(now.states - from.states));
+    if (now.read_bytes != from.read_bytes)
+        append(text, ", %.1f MB read", static_cast<double>(now.read_bytes - from.read_bytes) / 1e6);
+    append(text, ", %.1f MB uploaded", static_cast<double>(now.upload_bytes - from.upload_bytes) / 1e6);
+    if (now.sound_late != from.sound_late)
         append(text, ", the sound was late");
     zlog_write(p->log, ZLOG_INFO, "stutter: %s. %s", text.c_str(), where(p).c_str());
 }
@@ -184,15 +194,24 @@ bool stutter_turn(PlayLog *p, uint64_t turn) {
     /* The first turns only tell what is usual. */
     constexpr int kKnown = 20;
     bool told = false;
-    if (p->turns_known >= kKnown && turn >= kStutterNs && ms >= kStutterTimes * p->usual_ms) {
-        told = p->stutters++ < kStutterLines;
+    const bool stutter = p->turns_known >= kKnown && turn >= kStutterNs && ms >= kStutterTimes * p->usual_ms;
+    if (stutter) {
+        /* A long one has its line also when small ones took theirs. */
+        told = p->stutters++ < kStutterLines || (turn >= kLongNs && p->long_turns < kLongLines);
         if (told)
             write_stutter(p, ms, now);
     } else if (p->turns_known > 0) {
         const double share = p->turns_known < kKnown ? 1.0 / p->turns_known : 1.0 / 32;
         p->usual_ms += (ms - p->usual_ms) * share;
+        p->usual_processor += (now.processor_ms - p->last.processor_ms - p->usual_processor) * share;
         for (int k = 0; k < kHolds; k++)
             p->usual[k] += (now.ms[k] - p->last.ms[k] - p->usual[k]) * share;
+    }
+    p->crowd = stutter ? p->crowd + 1.0 : p->crowd * kCrowdFades;
+    p->after_stutter = stutter;
+    if (p->crowd >= kSlowPlace) {
+        p->turns_known = 0;
+        p->crowd = 0;
     }
     p->turns_known = std::min(p->turns_known + 1, kKnown);
     p->before = p->last;
@@ -232,6 +251,8 @@ void play_log_turn(PlayLog *p) {
         p->last_ns = now;
         p->last = p->before = totals_now();
         p->turns_known = 0;
+        p->crowd = 0;
+        p->after_stutter = false;
         return;
     }
     const uint64_t turn = now - p->last_ns;
