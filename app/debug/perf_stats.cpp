@@ -587,13 +587,17 @@ void stats_turn(PerfStats *s) {
     s->figures.number++;
     s->figures.seconds = static_cast<double>(now - s->stats_start_ns) / 1e9;
     s->figures.pictures = static_cast<double>(pictures) / std::max(s->figures.seconds, 1e-3);
-    s->figures.graphics_ms = timed_all_ms > 0 && s->stats_card_times > 0
-                                 ? timed_all_ms + static_cast<double>(s->stats_card_ns) /
-                                                      static_cast<double>(s->stats_card_times) / 1e6
-                                 : timed_all_ms;
+    s->figures.vertices_ms = timed_all_ms > 0 && s->stats_card_times > 0
+                                 ? static_cast<double>(s->stats_card_ns) / static_cast<double>(s->stats_card_times) / 1e6
+                                 : 0;
+    s->figures.graphics_ms = timed_all_ms + s->figures.vertices_ms;
+    s->figures.occlusion_ms = timed_ms[ZR_GPU_TIMED_OCCLUSION];
+    s->figures.smoothing_ms = timed_ms[ZR_GPU_TIMED_ANTIALIAS];
+    s->figures.glow_ms = timed_ms[ZR_GPU_TIMED_GLOW];
+    s->figures.shadows_ms = timed_ms[ZR_GPU_TIMED_SHADOW];
     s->figures.longest_ms = static_cast<double>(s->stats_turn_max_ns) / 1e6;
     zp_perf_monitor(static_cast<int>(static_cast<double>(pictures) * 1e10 / static_cast<double>(now - s->stats_start_ns)),
-                    static_cast<int>(cpu_share * 100.0), static_cast<int>(timed_all_ms * 100.0),
+                    static_cast<int>(cpu_share * 100.0), static_cast<int>(s->figures.graphics_ms * 100.0),
                     static_cast<int>(resident_kib() / 1024));
     if (s->stats_log)
         zlog_write(

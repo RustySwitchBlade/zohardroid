@@ -162,11 +162,17 @@ DisplayRuntime *display_start(const DisplayOptions &o, ZpWindow *window, ZrConte
 /* Writes the window's windowed size and place back to the options and stops applying changes.
  * The runtime stays allocated: the registry's change callbacks keep its address. */
 void display_stop(DisplayRuntime *d);
+/* The figures of a period of play (PerfFigures): its length, the pictures a second, and the time of a picture on the graphics
+ * chip, all of it and of that the models' vertices and the passes of some effects. */
+struct DisplayFigures {
+    double seconds = 0, pictures = 0, graphics_ms = 0;
+    double vertices_ms = 0, occlusion_ms = 0, smoothing_ms = 0, glow_ms = 0, shadows_ms = 0;
+};
 /* With video.steady_60, once per period of the statistics while the game is played: takes the resolution down when the
  * graphics chip cannot keep 60 pictures a second or nearly so, to a step that fits the heaviest moment of the last two
- * minutes too, and goes up again step by step later. seconds is the period's length, pictures its rate, graphics_ms
- * the time of a picture on the chip. The setting video.resolution keeps its value. */
-void display_steady_turn(DisplayRuntime *d, double seconds, double pictures, double graphics_ms);
+ * minutes too, and goes up again step by step later. Where the lines cannot go down further it goes without some of the
+ * effects for a while (steady_effects.h). The settings keep their values. */
+void display_steady_turn(DisplayRuntime *d, const DisplayFigures &figures);
 
 /* One function per option for the settings pages. Each sets the option and so applies it. */
 void display_set_window_mode(DisplayRuntime *d, int mode); /* ZP_ */

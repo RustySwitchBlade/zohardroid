@@ -639,6 +639,7 @@ struct ZrGpuDevice {
     SpanSlot span_slots[kSpanSlots];
     int span_next = 0, span_pending = -1;
     uint64_t span_ns = 0;
+    bool span_asked = false; /* the present picture has work that a span measures, whether a slot was free for it or not */
     /* The device time of the passes (ZrGpuStats.timed_ns): the queries of the frame so far with
      * the kind of each pair, the first query not yet resolved, the buffer they are resolved into,
      * the slots they come back through (the one copied last is mapped after its submission) and
@@ -3730,6 +3731,7 @@ void encode_commands(ZrGpuDevice *d, WGPUCommandEncoder encoder) {
             WGPUPassTimestampWrites writes = WGPU_PASS_TIMESTAMP_WRITES_INIT;
             const bool timed = d->span_set && run_timing != 0;
             if (timed && (run_timing & 1)) {
+                d->span_asked = true;
                 /* A free slot for the result, or none: the span is then not measured. */
                 span_slot = -1;
                 for (int k = 0; k < kSpanSlots && span_slot < 0; k++) {
@@ -4363,6 +4365,10 @@ void publish_stats(ZrGpuDevice *d) {
     d->stats.buffer_bytes = d->vertex_stream.capacity + d->index_stream.capacity + d->surface_stream.capacity +
                             d->second_stream.capacity + d->uniform_capacity + d->ui_vertex_capacity + d->ui_index_capacity;
     d->stats.upload_rate_mib_s = d->upload_rate_mib_s;
+    /* The last span measured is no figure of a picture without one: the vertices may have gone to the processor. */
+    if (!d->span_asked)
+        d->span_ns = 0;
+    d->span_asked = false;
     collect_spans(d);
     d->stats.compute_ns = d->span_ns;
     collect_timing(d);

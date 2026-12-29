@@ -1348,7 +1348,8 @@ bool service(void *user) {
         zrt_clock_counters(&clock);
         if (!s->unfocused && !game_menu_is_open(s->menu) && !clock.paused && clock.speed_percent == ZRT_SPEED_NORMAL &&
             figures.longest_ms < 250.0)
-            display_steady_turn(s->display, figures.seconds, figures.pictures, figures.graphics_ms);
+            display_steady_turn(s->display, {figures.seconds, figures.pictures, figures.graphics_ms, figures.vertices_ms,
+                                             figures.occlusion_ms, figures.smoothing_ms, figures.glow_ms, figures.shadows_ms});
     }
 #endif
     start_guard_turn(s->start_guard, zp_time_ns() - s->held_ns);

@@ -1,5 +1,6 @@
 /* The display options and their application in a session. */
 #include "display.h"
+#include "steady_effects.h"
 
 #include "zohar/za_dev.h"
 #include "zohar/zlog.h"
@@ -239,7 +240,7 @@ void display_faster_drawing(const DisplayOptions &options) {
               "ZOHAR_SOFT_LAYERS", "ZOHAR_COPY_DRAWS", "ZOHAR_KEEP_FRAMEBUFFERS", "ZOHAR_ROW_JOBS", "ZOHAR_ROW_LONE",
               "ZOHAR_PLAIN_STREAMS", "ZOHAR_SOFT_PAIRS", "ZOHAR_SOFT_RUN", "ZOHAR_RUN_EDGES", "ZOHAR_SHORT_FOG",
               "ZOHAR_SPARE_COPIES", "ZOHAR_DROP_OUTSIDE", "ZOHAR_SMALL_TARGET", "ZOHAR_NEAR_BLUR", "ZOHAR_ROW_JOINS",
-              "ZOHAR_AUX_FIRST", "ZOHAR_DROP_UNSEEN", "ZOHAR_KEPT_ROWS", "ZOHAR_DRAW_THREAD",
+              "ZOHAR_AUX_FIRST", "ZOHAR_DROP_UNSEEN", "ZOHAR_KEPT_ROWS", "ZOHAR_DRAW_THREAD", "ZOHAR_BASE_ROWS",
               "ZOHAR_NO_DEPTH_FEATHER"})
             setenv(way, "0", 0);
 #else
@@ -429,6 +430,7 @@ struct DisplayRuntime {
      * what its pictures would take on the chip at the chosen resolution, and how long ago it was. */
     int steady_step = 0;
     double steady_late = 0, steady_good = 0, steady_settle = 0, steady_peak = 0, steady_peak_age = 0;
+    SteadyEffects steady_effects; /* what it goes without beside the lines (steady_effects.h) */
 };
 
 namespace {
@@ -458,10 +460,15 @@ int current_display_refresh_millihertz(const DisplayRuntime *d) {
 }
 
 /* video.steady_60 holds the other settings within what a phone's graphics chip draws in a sixtieth of a second: the
- * rate, the resolution, the bounce light, the reflections, supersampling and the models' vertices. The other effects stay as chosen, in the forms made for
- * phones (zr_phone_way). It leaves the values alone, which come back when it is turned off. */
+ * rate, the resolution, the bounce light, the reflections, supersampling and the models' vertices. The other effects stay
+ * as chosen, in the forms made for phones (zr_phone_way), while the chip keeps up with them at the fewest lines
+ * (steady_effects.h). It leaves the values alone, which come back when it is turned off. */
 bool steady_60(const DisplayOptions &o) {
     return o.steady_60 && zcfg_get_bool(o.steady_60);
+}
+/* Whether it goes without a part for now. */
+bool left_out(const DisplayRuntime *d, SteadyPart part) {
+    return steady_60(d->options) && steady_without(d->steady_effects, part);
 }
 
 int frame_rate_in_effect(const DisplayOptions &o) {
@@ -545,6 +552,8 @@ void apply_vertex_stage(void *user) {
      * battle on a Pixel 8 Pro) and differs in a few pixels. */
     if (steady_60(d->options) && asked == ZR_VERTEX_STAGE_FAST)
         asked = ZR_VERTEX_STAGE_VERY_FAST;
+    if (left_out(d, STEADY_VERTICES) && (asked == ZR_VERTEX_STAGE_FAST || asked == ZR_VERTEX_STAGE_VERY_FAST))
+        asked = ZR_VERTEX_STAGE_PRECISE;
     /* The comparison of the native variant is a developer's switch of the environment. */
     const char *native = std::getenv("ZOHAR_VERTEX_STAGE_COMPARE_NATIVE");
     const int use = zr_scene_set_vertex_stage(d->render, asked, native && native[0] == '1');
@@ -567,7 +576,7 @@ void apply_lighting(void *user) {
     DisplayRuntime *d = static_cast<DisplayRuntime *>(user);
     if (d->stopped || !d->options.lighting)
         return;
-    const int asked = zcfg_get_int(d->options.lighting);
+    const int asked = left_out(d, STEADY_LIGHT) ? static_cast<int>(ZR_LIGHTING_VERTEX) : zcfg_get_int(d->options.lighting);
     const int use = zr_scene_set_lighting(d->render, asked);
     lighting_refused = zr_gpu_lighting_refused(zr_context_gpu(d->render));
     zlog_write(d->log, ZLOG_INFO, "lighting %s%s%s", zcfg_enum_name(d->options.lighting, use),
@@ -585,7 +594,7 @@ void apply_shadows(void *user) {
         zr_scene_set_shadow_strength(d->render, zcfg_get_float(d->options.shadow_strength));
     if (d->options.shadow_softness)
         zr_scene_set_shadow_softness(d->render, zcfg_get_float(d->options.shadow_softness));
-    const int asked = zcfg_get_int(d->options.shadows);
+    const int asked = left_out(d, STEADY_SHADOWS) ? static_cast<int>(ZR_SHADOWS_ORIGINAL) : zcfg_get_int(d->options.shadows);
     const int use = zr_scene_set_shadows(d->render, asked);
     lighting_refused = zr_gpu_lighting_refused(zr_context_gpu(d->render));
     zlog_write(d->log, ZLOG_INFO, "shadows %s%s%s", zcfg_enum_name(d->options.shadows, use),
@@ -626,6 +635,16 @@ void apply_picture(void *user) {
         p.bounce = p.reflections = 0;
         if (p.antialiasing == ZR_ANTIALIASING_SSAA)
             p.antialiasing = ZR_ANTIALIASING_SMAA; /* the scene at 1.5 to 3 times the lines */
+        if (left_out(d, STEADY_OCCLUSION))
+            p.occlusion = 0;
+        if (left_out(d, STEADY_SMOOTHING))
+            p.antialiasing = ZR_ANTIALIASING_OFF;
+        if (left_out(d, STEADY_FOCUS))
+            p.dof = ZR_DOF_OFF;
+        if (left_out(d, STEADY_GLOW))
+            p.glow = p.lens_flare = 0;
+        if (left_out(d, STEADY_LIGHT))
+            p.materials = ZR_MATERIALS_CLASSIC;
     }
     const int rate = frame_rate_in_effect(o);
     if (rate >= 0 && rate < static_cast<int>(sizeof(kFrameRateValues) / sizeof(kFrameRateValues[0]))) {
@@ -812,6 +831,23 @@ void apply_display_change(void *user) {
         apply_hdr(d);
 }
 
+void apply_steady_effects(DisplayRuntime *d) {
+    apply_vertex_stage(d);
+    apply_lighting(d);
+    apply_shadows(d);
+    apply_picture(d);
+}
+
+/* A choice of the player's counts at once: it is drawn, and from there on it is seen again what fits. */
+void forget_steady_effects(void *user) {
+    DisplayRuntime *d = static_cast<DisplayRuntime *>(user);
+    const bool some = d->steady_effects.without != 0;
+    d->steady_effects = SteadyEffects{};
+    d->steady_effects.settle = 1.5;
+    if (some && !d->stopped)
+        apply_steady_effects(d);
+}
+
 } // namespace
 
 DisplayRuntime *display_start(const DisplayOptions &o, ZpWindow *window, ZrContext *render, int field_rate_millihertz,
@@ -871,6 +907,13 @@ DisplayRuntime *display_start(const DisplayOptions &o, ZpWindow *window, ZrConte
         apply_picture(d);
     }
     if (o.steady_60)
+        for (ZcfgOption *option :
+             {o.steady_60, o.resolution, o.vertex_stage, o.occlusion, o.occlusion_places, o.occlusion_characters, o.occlusion_radius,
+              o.antialiasing, o.antialiasing_level, o.dof, o.shadows, o.shadow_quality, o.shadow_strength, o.shadow_softness, o.glow,
+              o.glow_light, o.glow_bloom, o.lens_flare, o.lighting, o.materials})
+            if (option)
+                zcfg_on_change(option, forget_steady_effects, d);
+    if (o.steady_60)
         for (ZcfgOption *option : {o.scale, o.integer_aspect, o.aspect, o.cutscene_aspect})
             if (option)
                 zcfg_on_change(option, apply_shape, d);
@@ -921,9 +964,78 @@ void display_own_shader_cache() {
 #endif
 }
 
-void display_steady_turn(DisplayRuntime *d, double seconds, double pictures, double graphics_ms) {
+namespace {
+
+/* ZOHAR_STEADY_CHIP=FACTOR[:SECONDS], for tests: the graphics chip is taken for that much slower than it is, for so many
+ * seconds of play. */
+double pretended_slowness(double seconds) {
+    static double factor = 1, left = 1e9;
+    static const bool pretends = [] {
+        const char *value = std::getenv("ZOHAR_STEADY_CHIP");
+        return value && std::sscanf(value, "%lf:%lf", &factor, &left) >= 1 && factor > 0;
+    }();
+    if (!pretends || left <= 0)
+        return 1;
+    left -= seconds;
+    return factor;
+}
+
+/* What is left out beside the lines, from the figures of a second. True when that has changed. */
+bool steady_effects_step(DisplayRuntime *d, const DisplayFigures &figures) {
+    const DisplayOptions &o = d->options;
+    SteadyLoad load;
+    load.seconds = figures.seconds;
+    load.pictures = figures.pictures;
+    load.graphics_ms = figures.graphics_ms;
+    load.lines_left = d->steady_step < kSteadyLastStep && steady_lines(d, d->steady_step + 1) > 0;
+    load.parts[STEADY_VERTICES] = {zr_scene_vertex_stage(d->render) != ZR_VERTEX_STAGE_PRECISE, figures.vertices_ms};
+    /* What is drawn, not what is chosen: a driver may have refused it, and a scene may have nothing of it. The depth of field
+     * and the lens flares are timed with the glow. */
+    load.parts[STEADY_OCCLUSION] = {o.occlusion && zcfg_get_bool(o.occlusion) && figures.occlusion_ms > 0, figures.occlusion_ms};
+    load.parts[STEADY_SMOOTHING] = {o.antialiasing && zcfg_get_int(o.antialiasing) != ZR_ANTIALIASING_OFF && figures.smoothing_ms > 0,
+                                    figures.smoothing_ms};
+    load.parts[STEADY_FOCUS] = {o.dof && zcfg_get_int(o.dof) != ZR_DOF_OFF && figures.glow_ms > 0, 0};
+    load.parts[STEADY_SHADOWS] = {zr_scene_shadows(d->render) != ZR_SHADOWS_ORIGINAL && figures.shadows_ms > 0, figures.shadows_ms};
+    load.parts[STEADY_GLOW] = {((o.glow && zcfg_get_bool(o.glow)) || (o.lens_flare && zcfg_get_bool(o.lens_flare))) && figures.glow_ms > 0,
+                               figures.glow_ms};
+    load.parts[STEADY_LIGHT] = {zr_scene_lighting(d->render) != ZR_LIGHTING_VERTEX, 0};
+    const uint32_t before = d->steady_effects.without;
+    if (!steady_effects_turn(d->steady_effects, load))
+        return false;
+    static const char *const kNames[STEADY_PARTS] = {"vertices on the chip", "occlusion",     "anti-aliasing",  "depth of field",
+                                                     "dynamic shadows",      "glow and flares", "light per pixel"};
+    std::string gone, back;
+    for (int part = 0; part < STEADY_PARTS; part++) {
+        const uint32_t bit = 1u << part;
+        if ((before ^ d->steady_effects.without) & bit) {
+            std::string &list = d->steady_effects.without & bit ? gone : back;
+            list += (list.empty() ? "" : ", ") + std::string(kNames[part]);
+        }
+    }
+    zlog_write(d->log, ZLOG_INFO, "steady 60: %s%s (%.1f pictures a second, %.1f ms of graphics each)",
+               gone.empty() ? "again with " : "without ", (gone.empty() ? back : gone).c_str(), figures.pictures,
+               figures.graphics_ms);
+    apply_steady_effects(d);
+    d->steady_late = d->steady_good = 0;
+    d->steady_settle = 1.5;
+    return true;
+}
+
+} // namespace
+
+void display_steady_turn(DisplayRuntime *d, const DisplayFigures &measured) {
+    DisplayFigures figures = measured;
+    const double slower = pretended_slowness(measured.seconds);
+    for (double *ms : {&figures.graphics_ms, &figures.vertices_ms, &figures.occlusion_ms, &figures.smoothing_ms, &figures.glow_ms,
+                       &figures.shadows_ms})
+        *ms *= slower;
+    if (slower > 1 && figures.graphics_ms > 0)
+        figures.pictures = std::min(figures.pictures, 1000.0 / figures.graphics_ms);
+    const double seconds = figures.seconds, pictures = figures.pictures, graphics_ms = figures.graphics_ms;
     if (!d || d->stopped || d->step || !d->options.resolution || !steady_60(d->options) || pictures <= 0 ||
         graphics_ms <= 0)
+        return;
+    if (steady_effects_step(d, figures))
         return;
     if (d->steady_settle > 0) {
         d->steady_settle -= seconds;
@@ -965,15 +1077,17 @@ void display_steady_turn(DisplayRuntime *d, double seconds, double pictures, dou
     else if ((d->steady_late >= 1.0 || (late && graphics_ms > picture_ms)) && step < kSteadyLastStep &&
              steady_lines(d, step + 1) > 0)
         step = std::max(fits, step + 1); /* at once: each step too few would be late again */
-    else if (fits < step && ((d->steady_good >= kSteadyFitWait &&
-                              whole * steady_share(d, step - 1) < kSteadyRoom * picture_ms) ||
-                             d->steady_good >= kSteadyTrial))
+    else if (fits < step && (d->steady_effects.without & ~(1u << STEADY_VERTICES)) == 0 && /* the effects come back first */
+             ((d->steady_good >= kSteadyFitWait && whole * steady_share(d, step - 1) < kSteadyRoom * picture_ms) ||
+              d->steady_good >= kSteadyTrial))
         step--; /* it fits by the present time as well, or after a long while in any case */
     if (step == d->steady_step)
         return;
     if (step > 0 && steady_lines(d, step) == 0)
         step = 0; /* the window has become small meanwhile */
     d->steady_step = step;
+    d->steady_effects.late = 0; /* the new lines are judged first */
+    d->steady_effects.settle = std::max(d->steady_effects.settle, 1.5);
     d->steady_late = d->steady_good = 0;
     d->steady_settle = 1.5;
     if (step == 0) {

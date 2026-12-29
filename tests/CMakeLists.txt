@@ -170,6 +170,8 @@ zohar_test(test_audio_options test_audio_options.cpp ${PROJECT_SOURCE_DIR}/app/s
 target_link_libraries(test_audio_options PRIVATE zohar_app_headers)
 set_tests_properties(test_audio_options PROPERTIES ENVIRONMENT "SDL_AUDIODRIVER=dummy;SDL_VIDEODRIVER=dummy")
 target_link_libraries(test_display_options PRIVATE zohar_app_headers)
+zohar_test(test_steady_effects test_steady_effects.cpp)
+target_include_directories(test_steady_effects PRIVATE ${PROJECT_SOURCE_DIR}/app/settings)
 zohar_test(test_zmem test_zmem.cpp)
 zohar_test(test_zrt test_zrt.cpp)
 zohar_test(test_zrt_speed test_zrt_speed.cpp)

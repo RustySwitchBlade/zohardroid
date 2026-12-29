@@ -2560,7 +2560,7 @@
 "settings.video.faster_drawing.label" = "Dibujo más rápido"
 "settings.video.faster_drawing" = "Dibuja las sombras, los modelos, los efectos de luz y el desenfoque de formas más rápidas, lo que más ayuda a los móviles lentos. La imagen se ve igual.\nDesactívalo si algo se ve mal o el juego se cierra."
 "settings.video.steady_60.label" = "60 fps estables"
-"settings.video.steady_60" = "Muestra el juego a 60 imágenes por segundo.\nLos efectos que elegiste siguen activos, en versiones hechas para móviles. Solo la luz rebotada y los reflejos quedan apagados, porque a un móvil le llevan demasiado tiempo; el SMAA sustituye al supermuestreo (SSAA) y la resolución no pasa de 1080p. Baja por sí sola, y vuelve después, en los momentos más cargados y cuando el móvil se calienta.\nTus ajustes vuelven al desactivarlo."
+"settings.video.steady_60" = "Muestra el juego a 60 imágenes por segundo.\nLos efectos que elegiste siguen activos, en versiones hechas para móviles, mientras el móvil dé abasto. Solo la luz rebotada y los reflejos quedan apagados, porque a un móvil le llevan demasiado tiempo; el SMAA sustituye al supermuestreo (SSAA) y la resolución no pasa de 1080p. Baja por sí sola, y vuelve después, en los momentos más cargados y cuando el móvil se calienta.\nSi no basta, los efectos se apagan uno tras otro, primero la oclusión ambiental, y vuelven cuando hay margen.\nTus ajustes vuelven al desactivarlo."
 "settings.video.resolution.choice.240p" = "240p (320 x 240)"
 "settings.video.resolution.choice.original" = "original (512 x 448)"
 "settings.video.resolution.choice.480p" = "480p (640 x 480)"

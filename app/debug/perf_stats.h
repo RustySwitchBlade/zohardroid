@@ -20,6 +20,8 @@ struct PerfFigures {
     double seconds = 0;
     double pictures = 0;     /* a second */
     double graphics_ms = 0;  /* of a picture on the graphics chip, 0 when none was timed */
+    /* Of that the models' vertices, and the passes of some effects of their own. */
+    double vertices_ms = 0, occlusion_ms = 0, smoothing_ms = 0, glow_ms = 0, shadows_ms = 0;
     double longest_ms = 0;   /* the longest main turn */
 };
 const PerfFigures &perf_stats_figures(const PerfStats *s);
