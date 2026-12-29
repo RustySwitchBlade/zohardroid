@@ -1,6 +1,6 @@
 /* The play log: what a report of a problem needs to know of the play before it, in the log of the run. One line
- * for a picture that took far longer than its time, and one line every half minute with the speed, the load, where
- * the play is and, on Android, the heat and the battery. On by default on Android, where the reports come from
+ * for a picture that took far longer than those before it, with what took the time (a stutter), and one line every half
+ * minute with the speed, the load, where the play is and, on Android, the heat and the battery. On by default on Android, where the reports come from
  * (android/: ReportActivity), and off elsewhere (the setting debug.play_log). Main thread only. */
 #ifndef ZOHAR_APP_PLAY_LOG_H
 #define ZOHAR_APP_PLAY_LOG_H

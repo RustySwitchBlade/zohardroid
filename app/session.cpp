@@ -824,6 +824,7 @@ bool pause_while_unfocused(Session *s) {
     update_background_gamepad(s);
     update_cursor(s);
     zlog_write(s->log, ZLOG_INFO, "the window lost the focus: the game pauses until it has it back");
+    play_log_pause(s->play_log, "the window lost the focus");
     za_dev_pause_outputs(true);
     detectors_pause(true, "paused while the window has lost the focus");
     s->pause_loop = true;
@@ -841,6 +842,7 @@ bool pause_while_unfocused(Session *s) {
         za_dev_pause_outputs(false);
     detectors_pause(false, nullptr);
     zrt_clock_restart();
+    play_log_resume(s->play_log);
     zlog_write(s->log, ZLOG_INFO, "the game goes on");
     return keep_running;
 }
@@ -979,6 +981,7 @@ bool hold_while_paused(Session *s) {
         return true;
     zlog_write(s->log, ZLOG_INFO, "the game holds at logic frame %llu",
                static_cast<unsigned long long>(zrt_clock_frame_count()));
+    play_log_pause(s->play_log, "the game is paused");
     za_dev_pause_outputs(true);
     s->pause_loop = true;
     bool keep_running = true;
@@ -1016,6 +1019,7 @@ bool hold_while_paused(Session *s) {
     if (!zrt_clock_paused())
         za_dev_pause_outputs(false);
     zrt_clock_restart();
+    play_log_resume(s->play_log);
     zlog_write(s->log, ZLOG_INFO, "the game goes on from logic frame %llu%s",
                static_cast<unsigned long long>(zrt_clock_frame_count()), zrt_clock_paused() ? " for a step" : "");
     return keep_running;

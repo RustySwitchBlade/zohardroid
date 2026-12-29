@@ -1111,6 +1111,12 @@ typedef struct ZrGpuUploadTiming {
     uint64_t writes, bytes, ns;
 } ZrGpuUploadTiming;
 void zr_gpu_upload_timing(ZrGpuUploadTiming *out);
+/* The draw states that the thread which draws had to compile itself, because no other had yet: their number and the time a
+ * picture waited for them, summed since the start. Running totals, read by differences. Safe from any thread. */
+typedef struct ZrGpuBuildTiming {
+    uint64_t states, ns;
+} ZrGpuBuildTiming;
+void zr_gpu_build_timing(ZrGpuBuildTiming *out);
 /* The rate of the upload probe of the last device created for a game (ZrGpuStats.upload_rate_mib_s), at
  * least 1 once there was one, 0 before. The faster of two writes timed on a device that nothing uses
  * yet: the speed of the upload memory itself. Safe from any thread. */

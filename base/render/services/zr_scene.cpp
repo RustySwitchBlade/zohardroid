@@ -4365,6 +4365,8 @@ ZrGpuTextureLevels levels_for_run(const Scene &scene, const ZrDrawItem &item, Zr
     return levels;
 }
 
+#include "zr_scene_kept.inc"
+
 /* What prepare_item derived for an item, with the bytes of the inputs it read. */
 struct PreparedItem {
     std::vector<uint8_t> inputs;
@@ -4385,6 +4387,8 @@ struct PreparedItem {
     bool record_textured = false;
     std::vector<PreparedRun> runs;
     std::vector<RunStep> steps; /* one for each of runs */
+    /* The results of its rows where it stands still, by its places in the picture (kept_item). */
+    mutable std::vector<std::unique_ptr<KeptItem>> kept;
 };
 
 /* The items of a block, the one taken last first. */
@@ -5287,6 +5291,7 @@ const PreparedItem &prepared_item(Scene &scene, const ZrDrawItem &item) {
     if (p.used == scene.sequence)
         if (ZrFrame *waiting = zr_scene_rows_of.load(std::memory_order_relaxed))
             zr_scene_settle(waiting);
+    p.kept.clear();
     p.inputs.clear();
     InputWriter writer{p.inputs};
     prepare_inputs(scene, item, writer);
@@ -5457,6 +5462,96 @@ bool item_frustum_culled(const ZrFrame *f, const Scene &scene, const ZrDrawItem 
 }
 
 #include "zr_scene_rows.inc"
+
+/* Gives to w the bytes of everything that the rows of an item are computed from beside its set-up (PreparedItem) and the
+ * model's arrays: in as draw_item has it before the runs, what in points to, and the frame's. Those that move most often
+ * first. */
+template <typename Sink>
+void kept_inputs(const ZrDrawItem &item, const StageInput &in, bool skinned, float shape_weight, const int32_t frame[4], Sink &w) {
+    const uint32_t bones = skinned && item.bone_matrices && item.bone_count > 0 ? static_cast<uint32_t>(item.bone_count) : 0;
+    const uint32_t present = (in.lights ? 1u : 0u) | (in.alpha_fade ? 2u : 0u) | (in.plane_drop ? 4u : 0u) |
+                             (in.facing_drop ? 8u : 0u) | (in.projector ? 16u : 0u) | (in.reflection_rotation ? 32u : 0u) |
+                             (item.material_scroll ? 64u : 0u);
+    w.value(present);
+    w.value(bones);
+    if (bones)
+        w.bytes(item.bone_matrices, bones * 16 * sizeof(float));
+    w.value(shape_weight);
+    if (in.lights)
+        w.value(*in.lights);
+    w.value(*in.view);
+    StageInput plain = in;
+    plain.view = nullptr;
+    plain.lights = nullptr;
+    plain.alpha_fade = plain.plane_drop = plain.facing_drop = plain.projector = plain.reflection_rotation = nullptr;
+    w.value(plain);
+    if (in.alpha_fade)
+        w.bytes(in.alpha_fade, sizeof(RowShared::alpha_fade));
+    if (in.plane_drop)
+        w.bytes(in.plane_drop, sizeof(RowShared::plane_drop));
+    if (in.facing_drop)
+        w.bytes(in.facing_drop, sizeof(RowShared::facing_drop));
+    if (in.projector)
+        w.bytes(in.projector, sizeof(RowShared::projector));
+    if (in.reflection_rotation)
+        w.bytes(in.reflection_rotation, sizeof(RowShared::rotation));
+    if (item.material_scroll) {
+        w.value(item.material_count);
+        w.bytes(item.material_scroll, item.material_count * 4ull * sizeof(float));
+    }
+    w.bytes(frame, 4 * sizeof(int32_t));
+}
+
+/* The place of the item in the pictures before, when its inputs are the same as in the last kKeptStill of them, else null. The
+ * nth item with a key and a set-up has the place of the nth one before. Rows that wait hold results of places taken in this
+ * picture alone, and no such place gives its results away. */
+KeptItem *kept_item(const Scene &scene, const ZrDrawItem &item, const PreparedItem &p, const StageInput &in, float shape_weight,
+                    const int32_t frame[4]) {
+    KeptItem *place = nullptr, *gone = nullptr;
+    for (const std::unique_ptr<KeptItem> &k : p.kept) {
+        if (k->used == scene.sequence)
+            continue;
+        if (k->key == item.key) {
+            place = k.get();
+            break;
+        }
+        if (k->used + kKeptAge < scene.sequence)
+            gone = k.get();
+    }
+    if (!place && !gone) {
+        if (p.kept.size() >= kKeptPlaces)
+            return nullptr;
+        p.kept.push_back(std::make_unique<KeptItem>());
+        gone = p.kept.back().get();
+    }
+    /* A place that was not in the picture before begins again: what an old address holds could have changed. */
+    const bool follows = place && place->used + 1 == scene.sequence;
+    if (!place)
+        place = gone;
+    place->used = scene.sequence;
+    place->key = item.key;
+    const bool stands = follows && std::memcmp(place->clip, in.clip_matrix, sizeof(place->clip)) == 0;
+    if (stands && place->still) {
+        InputMatch match{place->inputs.data(), place->inputs.data() + place->inputs.size()};
+        kept_inputs(item, in, p.skinned, shape_weight, frame, match);
+        if (match.same && match.at == match.end) {
+            if (place->still < kKeptStill)
+                place->still++;
+            return place->still == kKeptStill ? place : nullptr;
+        }
+    }
+    place->forget();
+    place->still = 0;
+    if (stands) {
+        place->inputs.clear();
+        InputWriter writer{place->inputs};
+        kept_inputs(item, in, p.skinned, shape_weight, frame, writer);
+        place->still = 1;
+    } else {
+        std::memcpy(place->clip, in.clip_matrix, sizeof(place->clip));
+    }
+    return nullptr;
+}
 
 void record_shadow_receiver(ZrFrame *f, Scene &scene, ZrModel *model, const Block &block, const ZrDrawItem &item);
 bool shadow_may_fall(const Scene &scene, const Block &block, const ZrDrawItem &item);
@@ -5855,6 +5950,15 @@ void draw_item(ZrFrame *f, Scene &scene, const ZrDrawItem &item) {
     const bool drops_outside = drops_on && (!record || scene.debug_stats) && !scene.shadow.open && !scene.want_surface && !aux_open &&
                                space_width > 0 && space_height > 0 && !zr_step_scan::on() &&
                                !(scene.view.camera.flags & ZR_VIEW_CAMERA_DRAW_ALL);
+    /* The results of the pictures before, where the item stands still. Not with lights by material, which are the runs'. */
+    static const bool keeps_on = zr_phone_way("ZOHAR_KEPT_ROWS");
+    KeptItem *kept = nullptr;
+    if (keeps_on && rows && !item.material_lights) {
+        const int32_t frame[4] = {space_width, space_height, drops_outside, zr_frame_unsnapped(f)};
+        kept = kept_item(scene, item, p, in, shape_weight, frame);
+        if (kept)
+            kept->rows.resize(p.runs.size());
+    }
     auto draw_row = [&](size_t r) -> uint32_t {
         const PreparedRun &pr = p.runs[r];
         uint32_t strips = 1, count = pr.n, untextured = pr.untextured;
@@ -5883,10 +5987,20 @@ void draw_item(ZrFrame *f, Scene &scene, const ZrDrawItem &item) {
             record->vertices += count;
             record->triangles_in += triangles_in;
         }
-        run_input(pr);
         RowJob &job = row_jobs().next(f, scene);
-        job.in = in;
-        job.prepare = prepare_at(pr.local);
+        std::unique_ptr<RowResult> *const place = kept ? &kept->rows[r] : nullptr;
+        const RowResult *const result = place ? place->get() : nullptr;
+        const bool computed = !result || kept_check_on();
+        job.kept = computed ? nullptr : result;
+        job.expected = computed ? result : nullptr;
+        job.keep = result ? nullptr : place;
+        if (computed) {
+            run_input(pr);
+            job.in = in;
+            job.prepare = prepare_at(pr.local);
+        } else {
+            stats.rows_kept++;
+        }
         job.run = &pr;
         job.steps = &p.steps[r];
         job.strips = strips;
@@ -5908,8 +6022,10 @@ void draw_item(ZrFrame *f, Scene &scene, const ZrDrawItem &item) {
         job.block = &block;
         job.model = model;
         job.bone_count = item.bone_count;
-        row_jobs().keep_inputs(job, in_row_item, skinned ? item.bone_count : 0);
-        in_row_item = true;
+        if (computed) {
+            row_jobs().keep_inputs(job, in_row_item, skinned ? item.bone_count : 0);
+            in_row_item = true;
+        }
         row_jobs().queue();
         return strips;
     };

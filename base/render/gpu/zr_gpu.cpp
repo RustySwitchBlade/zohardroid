@@ -699,6 +699,24 @@ uint64_t timing_now_ns() {
                                      .count());
 }
 
+/* zr_gpu_build_timing. */
+struct BuildTiming {
+    std::atomic<uint64_t> states{0}, ns{0};
+} g_build_timing;
+struct BuildTimer {
+    uint64_t start = timing_now_ns();
+    BuildTimer() = default;
+    BuildTimer(const BuildTimer &) = delete;
+    BuildTimer &operator=(const BuildTimer &) = delete;
+    ~BuildTimer() {
+        const uint64_t ns = timing_now_ns() - start;
+        if (ns < 100000) /* it was there already */
+            return;
+        g_build_timing.states.fetch_add(1, std::memory_order_relaxed);
+        g_build_timing.ns.fetch_add(ns, std::memory_order_relaxed);
+    }
+};
+
 void count_timed_upload(uint64_t bytes, uint64_t start_ns) {
     const uint64_t ns = timing_now_ns() - start_ns;
     g_upload_timing.writes.fetch_add(1, std::memory_order_relaxed);
@@ -888,12 +906,8 @@ WGPUBindGroup texture_group(ZrGpuDevice *d, ZrGpuTexture *t, int sampler) {
     return t->bind_groups[sampler];
 }
 
-static bool no_srgb_view() { /* TEST LINE no_srgb_view */
-    static const bool none = std::getenv("ZOHAR_NO_SRGB_VIEW") != nullptr;
-    return none;
-}
 WGPUTextureView srgb_view_of(ZrGpuTexture *t) {
-    if (no_srgb_view() || !t || t->format != ZR_GPU_FORMAT_RGBA8 || !(t->usage & ZR_GPU_USAGE_SAMPLED) ||
+    if (!t || t->format != ZR_GPU_FORMAT_RGBA8 || !(t->usage & ZR_GPU_USAGE_SAMPLED) ||
         (t->usage & ZR_GPU_USAGE_STORAGE))
         return nullptr;
     if (!t->srgb_view) {
@@ -2085,6 +2099,7 @@ static void compile_waiting(ZrGpuDevice *d, ZrGpuPipeline *p) {
     if (at != d->handles.end()) {
         p->pipeline = at->second;
     } else {
+        BuildTimer timer;
         p->pipeline = take_built(d->states, p->key);
         if (!p->pipeline)
             p->pipeline =
@@ -2553,7 +2568,10 @@ ZrGpuPipeline *create_pipeline(ZrGpuDevice *d, const ZrGpuPipelineDesc &desc, co
     } else {
         const bool told = zlog_enabled(log_channel(), ZLOG_DEBUG);
         const auto start = told ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point();
-        p->pipeline = build_render_pipeline_handle(d->device, prep);
+        {
+            BuildTimer timer;
+            p->pipeline = build_render_pipeline_handle(d->device, prep);
+        }
         d->handles[prep.key] = p->pipeline;
         built_handle = true;
         /* The states made while the game runs are those that zr_gpu_warm_draw_programs leaves out: each can cost a
@@ -5345,6 +5363,13 @@ void zr_gpu_upload_timing(ZrGpuUploadTiming *out) {
     out->ns = g_upload_timing.ns.load(std::memory_order_relaxed);
 }
 
+void zr_gpu_build_timing(ZrGpuBuildTiming *out) {
+    if (!out)
+        return;
+    out->states = g_build_timing.states.load(std::memory_order_relaxed);
+    out->ns = g_build_timing.ns.load(std::memory_order_relaxed);
+}
+
 uint64_t zr_gpu_error_count(ZrGpuDevice *d) {
     return d->errors.load();
 }
@@ -5542,7 +5567,7 @@ ZrGpuTexture *zr_gpu_texture_create_levels(ZrGpuDevice *d, int width, int height
     if (usage & ZR_GPU_USAGE_STORAGE)
         desc.usage |= WGPUTextureUsage_StorageBinding;
     const WGPUTextureFormat srgb_view_fmt = WGPUTextureFormat_RGBA8UnormSrgb;
-    if (format == ZR_GPU_FORMAT_RGBA8 && (usage & ZR_GPU_USAGE_SAMPLED) && !(usage & ZR_GPU_USAGE_STORAGE) && !no_srgb_view()) {
+    if (format == ZR_GPU_FORMAT_RGBA8 && (usage & ZR_GPU_USAGE_SAMPLED) && !(usage & ZR_GPU_USAGE_STORAGE)) {
         desc.viewFormatCount = 1;
         desc.viewFormats = &srgb_view_fmt;
     }
