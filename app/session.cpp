@@ -1268,7 +1268,8 @@ void achievement_popup_turn_session(Session *s) {
     AchievementIndicators indicators = achievements_indicators(s->achievements);
     indicators.indicator_place = zcfg_get_int(s->achievement_options->indicator_position);
     indicators.progress_place = zcfg_get_int(s->achievement_options->progress_position);
-    achievement_popup_turn(s->overlay, now, zcfg_get_int(s->achievement_options->position), indicators);
+    achievement_popup_turn(s->overlay, now, zcfg_get_int(s->achievement_options->position),
+                           achievement_scale(s->achievement_options), indicators);
 }
 /* The main thread's turn, once per round of the game's threads. */
 bool service(void *user) {

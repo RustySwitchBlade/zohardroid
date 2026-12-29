@@ -112,6 +112,7 @@ struct ZdbgOverlay {
     };
     std::vector<Popup> popups; /* zdbg_overlay_set_popups */
     int popup_place = 0;
+    float popup_scale = 1.0f; /* zdbg_overlay_set_popup_scale */
     std::string popup_title_path, popup_text_path; /* zdbg_overlay_set_popup_fonts */
     ImFont *popup_title_font = nullptr, *popup_text_font = nullptr;
     bool popup_fonts_pending = false;
@@ -749,6 +750,14 @@ void zdbg_overlay_set_indicators(ZdbgOverlay *o, const char *const *icons, int c
     if (progress)
         o->progress = std::move(card);
     o->progress_icon = icon;
+    o->passive_cached = false;
+}
+
+void zdbg_overlay_set_popup_scale(ZdbgOverlay *o, float scale) {
+    scale = std::clamp(scale, 0.5f, 4.0f);
+    if (scale == o->popup_scale)
+        return;
+    o->popup_scale = scale;
     o->passive_cached = false;
 }
 
@@ -1391,11 +1400,17 @@ float column_left(const ImGuiViewport *v, int place, float width, float margin) 
                                          : v->WorkSize.x - width - margin);
 }
 
+/* The size of a popup's unit in pixels: 720 to the picture's height at the usual size, and never so large that a card
+ * is wider than the picture. */
+float popup_unit(const ZdbgOverlay *o, const ImGuiViewport *v) {
+    return std::min(v->WorkSize.y / 720.0f * o->popup_scale, v->WorkSize.x / 560.0f);
+}
+
 /* The progress card, then the challenge icons in a row, each at its place of the settings. They
  * stack after what is already at that place. */
 void draw_indicators(ZdbgOverlay *o, float *edges) {
     const ImGuiViewport *viewport = ImGui::GetMainViewport();
-    const float scale = viewport->WorkSize.y / 720.0f;
+    const float scale = popup_unit(o, viewport);
     if (scale <= 0.0f)
         return; /* minimized */
     /* Close to the corner, but clear of the border. */
@@ -1450,12 +1465,12 @@ void draw_indicators(ZdbgOverlay *o, float *edges) {
 }
 
 /* The popups, stacked from their place's edge, Orbitron over Saira. Sizes follow the picture's
- * height. */
+ * height and the size that the player chose. */
 void draw_popups(ZdbgOverlay *o, float *edges) {
     if (o->popups.empty())
         return;
     const ImGuiViewport *viewport = ImGui::GetMainViewport();
-    const float scale = viewport->WorkSize.y / 720.0f;
+    const float scale = popup_unit(o, viewport);
     if (scale <= 0.0f)
         return; /* minimized */
     const float margin = 24.0f * scale, pad_x = 18.0f * scale, pad_y = 13.0f * scale, gap = 14.0f * scale;

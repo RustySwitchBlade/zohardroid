@@ -182,6 +182,15 @@ public class ZoharActivity extends SDLActivity {
         return 0;
     }
 
+    /** Called by the native code: whether the sticks on the screen come to the finger (1) or stay where they are (0). */
+    public int touchControlsFloating(final int on) {
+        runOnUiThread(() -> {
+            if (mTouchControls != null)
+                mTouchControls.setFloatingSticks(on != 0);
+        });
+        return 0;
+    }
+
     /**
      * Called by the native code: the screen on which the player moves and resizes the gamepad on the screen. It
      * lies over the settings that opened it. The launcher has no gamepad of its own and shows one for this only.

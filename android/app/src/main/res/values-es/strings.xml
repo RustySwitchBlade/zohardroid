@@ -25,8 +25,13 @@
     <string name="report_no_browser">No se encontró ningún navegador. Guarda el informe en Descargas.</string>
     <string name="report_saved">Guardado en Descargas: %1$s</string>
     <string name="report_not_saved">No se pudo guardar el informe.</string>
-    <string name="touch_help_move">Arrastra un control para moverlo.</string>
-    <string name="touch_help_size">Toca uno y usa \u2212 y + o dos dedos para cambiar su tamaño.</string>
+    <string name="touch_help_move">Arrastra un control para moverlo o cambia su tamaño con dos dedos.</string>
+    <string name="touch_help_one">Toca un espacio vacío para cambiar todos a la vez.</string>
+    <string name="touch_help_all">El tamaño y la opacidad cambian todos los controles. Toca uno para elegirlo.</string>
+    <string name="touch_size">Tamaño</string>
+    <string name="touch_opacity">Opacidad</string>
+    <string name="touch_hide">Ocultar</string>
+    <string name="touch_show">Mostrar</string>
     <string name="touch_reset">Restablecer</string>
     <string name="touch_cancel">Cancelar</string>
     <string name="touch_save">Guardar</string>

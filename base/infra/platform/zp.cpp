@@ -1613,6 +1613,10 @@ void zp_touch_controls_fade(int seconds) {
     android_call_int("touchControlsFade", seconds, 0);
 }
 
+void zp_touch_controls_floating(bool on) {
+    android_call_int("touchControlsFloating", on ? 1 : 0, 0);
+}
+
 bool zp_touch_controls_edit(void) {
     return android_call_int("editTouchControls", 0, 0) != 0;
 }
@@ -2034,6 +2038,9 @@ void zp_report_exit_status(int) {
 }
 
 void zp_touch_controls_fade(int) {
+}
+
+void zp_touch_controls_floating(bool) {
 }
 
 void zp_touch_controls_menu(bool) {

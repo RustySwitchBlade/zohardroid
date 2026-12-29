@@ -118,7 +118,7 @@ void achievement_popup_add(const AchievementPopup &popup, bool sound_on) {
     g_popups.push_back({popup, sound_on, 0});
 }
 
-void achievement_popup_turn(ZdbgOverlay *overlay, uint64_t now_ns, int place,
+void achievement_popup_turn(ZdbgOverlay *overlay, uint64_t now_ns, int place, float scale,
                             const AchievementIndicators &indicators) {
     if (g_sound && SDL_GetAudioStreamQueued(g_sound) <= 0 && SDL_GetAudioStreamAvailable(g_sound) <= 0)
         stop_sound();
@@ -147,9 +147,9 @@ void achievement_popup_turn(ZdbgOverlay *overlay, uint64_t now_ns, int place,
         zdbg_overlay_set_popup_fonts(overlay, (base + "ui/fonts/Orbitron-Bold.ttf").c_str(),
                                      (base + "ui/fonts/SairaSemiCondensed-SemiBold.ttf").c_str());
     }
-    if (overlay)
-        zdbg_overlay_set_popups(overlay, shown.data(), static_cast<int>(shown.size()), place);
     if (overlay) {
+        zdbg_overlay_set_popup_scale(overlay, scale);
+        zdbg_overlay_set_popups(overlay, shown.data(), static_cast<int>(shown.size()), place);
         std::vector<const char *> icons;
         for (const std::string &icon : indicators.challenges)
             icons.push_back(icon.c_str());

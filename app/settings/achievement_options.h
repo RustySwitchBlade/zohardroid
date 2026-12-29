@@ -24,10 +24,13 @@ struct AchievementOptions {
     ZcfgOption *indicator_position = nullptr; /* achievements.indicator_position: ACHIEVEMENT_AT_ */
     ZcfgOption *progress = nullptr;     /* achievements.progress: the card of the progress just made */
     ZcfgOption *progress_position = nullptr;  /* achievements.progress_position: ACHIEVEMENT_AT_ */
+    ZcfgOption *size = nullptr;         /* achievements.size: of all three, in percent (achievement_scale) */
     ZcfgOption *sound = nullptr;        /* achievements.sound: the sound of an unlock */
     ZcfgOption *user = nullptr;         /* achievements.user: who is signed in, "" for nobody (not listed) */
 };
 
 void achievement_register_options(ZcfgRegistry *r, AchievementOptions *out);
+/* What achievements.size says, 1 for the usual size. */
+float achievement_scale(const AchievementOptions *options);
 
 #endif

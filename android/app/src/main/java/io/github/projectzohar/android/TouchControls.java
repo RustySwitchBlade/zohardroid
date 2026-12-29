@@ -38,8 +38,10 @@ import java.util.Map;
  * (controllerUsed), the controls fade out. They stay
  * where they are: a touch brings them back, and one that lands on a control works it at once, but for the Zohar.
  *
- * The player moves the parts and makes them larger or smaller on a screen of its own (startEdit), which the
- * launcher's settings and those over a game open. TouchLayout keeps the places.
+ * The player moves the parts, makes them larger, smaller or fainter and takes away those not needed on a screen of its
+ * own (startEdit), which the launcher's settings and those over a game open. TouchLayout keeps what was chosen.
+ *
+ * With floating sticks (setFloatingSticks) a stick comes to the finger that lands beside every other control.
  */
 public final class TouchControls extends View {
     private static final int CYAN = 0x8FE0FF, DEEP = 0x061026, LIT = 0x1B4C8C, GOLD = 0xE8C36A;
@@ -59,6 +61,8 @@ public final class TouchControls extends View {
         float dx, dy;         // a stick's place, -1 to 1
         int held;             // a directional pad's held directions (bits: up 1, down 2, left 4, right 8)
         float ox, oy, or, ow, oh; // place in its part, reach and size when the part is at size 1
+        Part part;            // the part it belongs to; the monitor has none
+        boolean away;         // a floating stick that is where the finger came down
     }
 
     /** What the player moves and resizes as one: a control, or the four face buttons together. */
@@ -66,6 +70,8 @@ public final class TouchControls extends View {
         String id;
         float baseX, baseY;   // where it is by default, in pixels
         float x, y, size = 1f;
+        float opacity = 1f;   // 0: not to be seen, but there
+        boolean hidden;       // taken away by the player
         float halfW, halfH;   // half its width and height at size 1
         final List<Control> controls = new ArrayList<>();
     }
@@ -76,6 +82,8 @@ public final class TouchControls extends View {
 
     private final List<Control> mControls = new ArrayList<>();
     private boolean mMenuOpen;
+    private boolean mFloating;    // a stick comes to where the finger lands
+    private float mOpacity = 1f;  // of what is being drawn: argb() counts it in
     private final Paint mFill = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final Paint mLine = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final Paint mText = new Paint(Paint.ANTI_ALIAS_FLAG);
@@ -122,6 +130,15 @@ public final class TouchControls extends View {
     public void setFadeAfter(int seconds) {
         mFadeAfterMs = Math.max(0, seconds) * 1000L;
         wake();
+    }
+
+    /** Whether a stick comes to the finger (true) or stays where it is. */
+    public void setFloatingSticks(boolean on) {
+        if (mFloating == on)
+            return;
+        releaseAll();
+        mFloating = on;
+        invalidate();
     }
 
     /** Shows the controls and counts anew to when they fade. */
@@ -331,6 +348,7 @@ public final class TouchControls extends View {
             c.or = c.r;
             c.ow = c.w;
             c.oh = c.h;
+            c.part = p;
         }
         mParts.add(p);
     }
@@ -365,24 +383,38 @@ public final class TouchControls extends View {
             if (at == null)
                 continue;
             p.size = Math.max(TouchLayout.SMALLEST, Math.min(TouchLayout.LARGEST, at.size));
+            p.opacity = Math.max(leastOpacity(p), Math.min(1f, at.opacity));
+            p.hidden = at.hidden && canHide(p);
             p.x = (at.side == 'L' ? 0f : at.side == 'R' ? getWidth() : getWidth() / 2f) + at.x * mUnit;
             p.y = at.y * mUnit;
             place(p);
         }
     }
 
-    /** The places of the parts that are not where they are by default. */
+    /** The way to the settings stays: without it a player could not get the other controls back during a game. */
+    private static boolean canHide(Part p) {
+        return !"menu".equals(p.id);
+    }
+
+    private static float leastOpacity(Part p) {
+        return canHide(p) ? 0f : 0.2f;
+    }
+
+    /** The places of the parts that are not as they are by default. */
     private Map<String, TouchLayout.Place> places() {
         final Map<String, TouchLayout.Place> all = new HashMap<>();
         final float w = getWidth();
         for (Part p : mParts) {
-            if (Math.hypot(p.x - p.baseX, p.y - p.baseY) < 0.05f * mUnit && Math.abs(p.size - 1f) < 0.005f)
+            if (Math.hypot(p.x - p.baseX, p.y - p.baseY) < 0.05f * mUnit && Math.abs(p.size - 1f) < 0.005f
+                    && p.opacity > 0.995f && !p.hidden)
                 continue;
             final TouchLayout.Place at = new TouchLayout.Place();
             at.side = Math.abs(p.x - w / 2) < w * 0.1f ? 'C' : p.x < w / 2 ? 'L' : 'R';
             at.x = (p.x - (at.side == 'L' ? 0f : at.side == 'R' ? w : w / 2)) / mUnit;
             at.y = p.y / mUnit;
             at.size = p.size;
+            at.opacity = p.opacity;
+            at.hidden = p.hidden;
             all.put(p.id, at);
         }
         return all;
@@ -390,19 +422,22 @@ public final class TouchControls extends View {
 
     // ---- Moving and resizing the controls ----
 
-    private static final int PANEL_SMALLER = 0, PANEL_LARGER = 1, PANEL_RESET = 2, PANEL_CANCEL = 3, PANEL_SAVE = 4;
+    private static final int PANEL_SMALLER = 0, PANEL_LARGER = 1, PANEL_FAINTER = 2, PANEL_CLEARER = 3, PANEL_HIDE = 4,
+            PANEL_RESET = 5, PANEL_CANCEL = 6, PANEL_SAVE = 7;
 
     private boolean mEditing;
     private Map<String, TouchLayout.Place> mDraft; // the places on the screen now, kept over a change of its size
     private Runnable mEditDone;
     private Part mSelected;
     private final RectF mPanel = new RectF();
-    private final RectF[] mPanelButtons = {new RectF(), new RectF(), new RectF(), new RectF(), new RectF()};
+    private final RectF[] mPanelButtons = {new RectF(), new RectF(), new RectF(), new RectF(), new RectF(), new RectF(),
+            new RectF(), new RectF()};
     private int mPanelHeld = -1;
     private boolean mPanelDragged;         // the finger is on the panel beside its buttons
     private boolean mPanelPlaced;          // the player put it where it is: it stays there
     private int mDragPointer = -1;
     private boolean mDragging;             // the finger has moved far enough to mean it
+    private boolean mBeside;               // one finger is down where nothing is, and has not moved
     private Part mChosenBefore;            // the part that was chosen when the finger came down
     private float mDragX, mDragY;          // from the finger to the middle of the part
     private float mPinchFrom, mPinchSize;  // the fingers' distance and the part's size when the second came down
@@ -474,21 +509,22 @@ public final class TouchControls extends View {
         for (Part p : mParts) {
             p.x = p.baseX;
             p.y = p.baseY;
-            p.size = 1f;
+            p.size = p.opacity = 1f;
+            p.hidden = false;
             place(p);
         }
         placeAll(places);
     }
 
     /**
-     * The panel, two rows of buttons under two lines of text: in the middle of the screen, where no control is by
-     * default. Once the player has put one there, where it covers the least of the controls. On a small screen that
-     * can still be one: the panel can be dragged too, and then stays where it was put.
+     * The panel, two rows of buttons under two lines of text: size and opacity, then what else there is. In the middle
+     * of the screen, where no control is by default. Once the player has put one there, where it covers the least of the
+     * controls. On a small screen that can still be one: the panel can be dragged too, and then stays where it was put.
      */
     private void layoutPanel() {
         if (mPanelPlaced)
             return;
-        final float u = mUnit, w = 58f * u, h = 33f * u;
+        final float u = mUnit, w = 74f * u, h = 37f * u;
         final float[] across = {0.5f, 0.3f, 0.7f}, down = {0.44f, 0.8f, 0.2f};
         float least = Float.MAX_VALUE;
         for (float dy : down) {
@@ -515,11 +551,41 @@ public final class TouchControls extends View {
     private void layoutPanelButtons() {
         final float u = mUnit, gap = 1.6f * u, bh = 8.6f * u;
         final float bottom = mPanel.bottom - 2f * u, left = mPanel.left + 2f * u, right = mPanel.right - 2f * u;
-        final float top2 = bottom - bh, top1 = top2 - gap - bh, third = (right - left - 2 * gap) / 3;
-        mPanelButtons[PANEL_SMALLER].set(left, top1, left + third, top1 + bh);
-        mPanelButtons[PANEL_LARGER].set(right - third, top1, right, top1 + bh);
-        for (int i = 0; i < 3; i++)
-            mPanelButtons[PANEL_RESET + i].set(left + i * (third + gap), top2, left + i * (third + gap) + third, top2 + bh);
+        final float top2 = bottom - bh, top1 = top2 - gap - bh, step = 9.5f * u;
+        // Size on the left half and opacity on the right: less, the figure, more.
+        final float half = (right - left - 3f * u) / 2;
+        for (int i = 0; i < 2; i++) {
+            final float from = left + i * (half + 3f * u);
+            mPanelButtons[PANEL_SMALLER + 2 * i].set(from, top1, from + step, top1 + bh);
+            mPanelButtons[PANEL_LARGER + 2 * i].set(from + half - step, top1, from + half, top1 + bh);
+        }
+        final float fourth = (right - left - 3 * gap) / 4;
+        for (int i = 0; i < 4; i++)
+            mPanelButtons[PANEL_HIDE + i].set(left + i * (fourth + gap), top2, left + i * (fourth + gap) + fourth, top2 + bh);
+    }
+
+    /** What the panel's buttons change: the chosen part, or all of them while none is. */
+    private List<Part> chosen() {
+        return mSelected != null ? java.util.Collections.singletonList(mSelected) : mParts;
+    }
+
+    /** The size or opacity of what is chosen in percent, "\u2013" where the parts differ. */
+    private String shared(boolean opacity) {
+        int percent = -1;
+        for (Part p : chosen()) {
+            // The least of the way to the settings is no difference that the player made.
+            if (opacity && mSelected == null && !canHide(p))
+                continue;
+            final int of = Math.round((opacity ? p.opacity : p.size) * 100f);
+            if (percent >= 0 && of != percent)
+                return "\u2013";
+            percent = of;
+        }
+        return percent < 0 ? "\u2013" : percent + " %";
+    }
+
+    private static float tenth(float value, float more) {
+        return Math.round(value * 10f + more) / 10f;
     }
 
     private void resize(Part p, float size) {
@@ -531,8 +597,17 @@ public final class TouchControls extends View {
         switch (button) {
         case PANEL_SMALLER:
         case PANEL_LARGER:
-            if (mSelected != null)
-                resize(mSelected, Math.round(mSelected.size * 10f + (button == PANEL_LARGER ? 1f : -1f)) / 10f);
+            for (Part p : chosen())
+                resize(p, tenth(p.size, button == PANEL_LARGER ? 1f : -1f));
+            break;
+        case PANEL_FAINTER:
+        case PANEL_CLEARER:
+            for (Part p : chosen())
+                p.opacity = Math.max(leastOpacity(p), Math.min(1f, tenth(p.opacity, button == PANEL_CLEARER ? 1f : -1f)));
+            break;
+        case PANEL_HIDE:
+            if (mSelected != null && canHide(mSelected))
+                mSelected.hidden = !mSelected.hidden;
             break;
         case PANEL_RESET:
             resetPlaces(new HashMap<>());
@@ -581,6 +656,7 @@ public final class TouchControls extends View {
         case MotionEvent.ACTION_DOWN:
             mPanelHeld = mDragPointer = -1;
             mPinchFrom = 0f;
+            mBeside = false;
             for (int i = 0; i < mPanelButtons.length; i++) {
                 if (mPanelButtons[i].contains(x, y))
                     mPanelHeld = i;
@@ -601,9 +677,11 @@ public final class TouchControls extends View {
                     mSelected = p;
                     grab(event, index);
                 }
+                mBeside = p == null;
             }
             break;
         case MotionEvent.ACTION_POINTER_DOWN:
+            mBeside = false;
             // Two fingers resize the part between them, or else the one that was chosen: the first finger may have come
             // down on another one beside it.
             if (event.getPointerCount() == 2 && mPanelHeld < 0 && !mPanelDragged) {
@@ -644,6 +722,7 @@ public final class TouchControls extends View {
                     place(mSelected);
                 }
             }
+            mBeside &= Math.hypot(event.getX(0) - mDownX, event.getY(0) - mDownY) <= mSlop;
             break;
         case MotionEvent.ACTION_POINTER_UP:
             // The finger that stays does not drag the part along from where the two were.
@@ -655,6 +734,10 @@ public final class TouchControls extends View {
             mPanelHeld = mDragPointer = -1;
             mPanelDragged = false;
             mPinchFrom = 0f;
+            // A tap beside all of them lets go of the chosen one: the panel is for all then.
+            if (mBeside)
+                mSelected = null;
+            mBeside = false;
             mDraft = places();
             // Not after its own buttons: it would jump away from under a finger that presses + again.
             if (held < 0)
@@ -668,6 +751,7 @@ public final class TouchControls extends View {
         case MotionEvent.ACTION_CANCEL:
             mPanelHeld = mDragPointer = -1;
             mPinchFrom = 0f;
+            mBeside = false;
             break;
         default:
             break;
@@ -692,24 +776,32 @@ public final class TouchControls extends View {
         mText.setLetterSpacing(0f);
         mText.setColor(argb(0xF0, 0xE6F8FF));
         final float room = mPanel.width() - 4f * u;
-        final int[] lines = {R.string.touch_help_move, R.string.touch_help_size};
+        final int[] lines = {R.string.touch_help_move, mSelected != null ? R.string.touch_help_one : R.string.touch_help_all};
         for (int i = 0; i < lines.length; i++)
             fitText(canvas, getResources().getString(lines[i]), mPanel.centerX(), mPanel.top + (3.9f + 4f * i) * u, room, 3.1f * u);
-        final String[] labels = {"\u2212", "+", getResources().getString(R.string.touch_reset),
-                getResources().getString(R.string.touch_cancel), getResources().getString(R.string.touch_save)};
+        final String[] labels = {"\u2212", "+", "\u2212", "+",
+                getResources().getString(mSelected != null && mSelected.hidden ? R.string.touch_show : R.string.touch_hide),
+                getResources().getString(R.string.touch_reset), getResources().getString(R.string.touch_cancel),
+                getResources().getString(R.string.touch_save)};
         for (int i = 0; i < mPanelButtons.length; i++) {
             final RectF b = mPanelButtons[i];
-            final boolean usable = i > PANEL_LARGER || mSelected != null;
+            final boolean usable = i != PANEL_HIDE || (mSelected != null && canHide(mSelected));
             mFill.setColor(argb(i == mPanelHeld ? 0xC0 : i == PANEL_SAVE ? 0x90 : 0x48, LIT));
             canvas.drawRoundRect(b, 1.2f * u, 1.2f * u, mFill);
             mLine.setColor(argb(usable ? 0xA0 : 0x30, CYAN));
             canvas.drawRoundRect(b, 1.2f * u, 1.2f * u, mLine);
             mText.setColor(argb(usable ? 0xFF : 0x50, 0xE6F8FF));
-            fitText(canvas, labels[i], b.centerX(), b.centerY(), b.width() - 2f * u, i <= PANEL_LARGER ? 6f * u : 3.6f * u);
+            fitText(canvas, labels[i], b.centerX(), b.centerY(), b.width() - 2f * u, i < PANEL_HIDE ? 6f * u : 3.6f * u);
         }
-        mText.setColor(argb(mSelected != null ? 0xFF : 0x50, 0xE6F8FF));
-        fitText(canvas, mSelected != null ? Math.round(mSelected.size * 100f) + " %" : "\u2013", mPanel.centerX(),
-                mPanelButtons[PANEL_SMALLER].centerY(), 16f * u, 4.2f * u);
+        final int[] names = {R.string.touch_size, R.string.touch_opacity};
+        for (int i = 0; i < names.length; i++) {
+            final RectF less = mPanelButtons[PANEL_SMALLER + 2 * i], more = mPanelButtons[PANEL_LARGER + 2 * i];
+            final float cx = (less.right + more.left) / 2, width = more.left - less.right - u;
+            mText.setColor(argb(0xB0, CYAN));
+            fitText(canvas, getResources().getString(names[i]), cx, less.top + 1.9f * u, width, 2.9f * u);
+            mText.setColor(argb(0xFF, 0xE6F8FF));
+            fitText(canvas, shared(i == 1), cx, less.top + 5.9f * u, width, 4.2f * u);
+        }
     }
 
     /** One line of text around a point, smaller where it would be wider than its room. */
@@ -737,8 +829,11 @@ public final class TouchControls extends View {
     }
 
     private void drawPart(Canvas canvas, Part p) {
+        // One that is not to be seen in the game is faint here, one that was taken away is crossed out.
+        mOpacity = p.hidden ? 0.3f : Math.max(0.3f, p.opacity);
         for (Control c : p.controls)
             drawControl(canvas, c);
+        mOpacity = 1f;
         final boolean chosen = p == mSelected;
         final float more = mUnit, rx = p.halfW * p.size + more, ry = p.halfH * p.size + more;
         mLine.setPathEffect(null);
@@ -746,6 +841,11 @@ public final class TouchControls extends View {
         mLine.setStrokeWidth(mUnit * (chosen ? 0.4f : 0.2f));
         mRect.set(p.x - rx, p.y - ry, p.x + rx, p.y + ry);
         canvas.drawRoundRect(mRect, 1.5f * mUnit, 1.5f * mUnit, mLine);
+        if (p.hidden) {
+            mLine.setColor(argb(0xB0, 0xFF8FA3));
+            mLine.setStrokeWidth(mUnit * 0.5f);
+            canvas.drawLine(p.x - rx, p.y + ry, p.x + rx, p.y - ry, mLine);
+        }
     }
 
     // ---- Touches on the gamepad ----
@@ -760,7 +860,8 @@ public final class TouchControls extends View {
         Control best = null;
         float bestDistance = Float.MAX_VALUE;
         for (Control c : mControls) {
-            if (c.kind == KIND_MONITOR || c.pointer >= 0 || (mMenuOpen && c.kind != KIND_MENU) || !covers(c, x, y))
+            if (c.kind == KIND_MONITOR || c.part.hidden || c.pointer >= 0 || (mMenuOpen && c.kind != KIND_MENU)
+                    || !covers(c, x, y))
                 continue;
             final float d = (float) Math.hypot(x - c.cx, y - c.cy);
             if (d < bestDistance) {
@@ -771,6 +872,24 @@ public final class TouchControls extends View {
         // The monitor only where no control is: it goes along with the button for the settings, over another perhaps.
         if (best == null && mMonitor != null && mMonitor.pointer < 0 && covers(mMonitor, x, y))
             best = mMonitor;
+        return best;
+    }
+
+    /**
+     * The stick for a finger that came down beside every control: the free one of that hand. Not at the top, where the
+     * settings and the shoulders are, and not in the middle.
+     */
+    private Control floatingStick(float x, float y) {
+        final float w = getWidth();
+        if (!mFloating || mMenuOpen || y < getHeight() * 0.25f || Math.abs(x - w / 2) < w * 0.05f)
+            return null;
+        Control best = null;
+        for (Control c : mControls) {
+            if (c.kind != KIND_STICK || c.part.hidden || c.pointer >= 0 || (c.part.x < w / 2) != (x < w / 2))
+                continue;
+            if (best == null || Math.hypot(x - c.cx, y - c.cy) < Math.hypot(x - best.cx, y - best.cy))
+                best = c;
+        }
         return best;
     }
 
@@ -819,6 +938,11 @@ public final class TouchControls extends View {
 
     private void press(Control c, int pointer, float x, float y) {
         c.pointer = pointer;
+        if (c.kind == KIND_STICK && mFloating) {
+            c.away = true;
+            c.cx = x;
+            c.cy = y;
+        }
         performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY);
         if (c.kind == KIND_BUTTON)
             ZoharPadBridge.button(c.keycode, true);
@@ -841,6 +965,10 @@ public final class TouchControls extends View {
             ZoharPadBridge.axis(c.axis, -1f);
         else if (c.kind == KIND_STICK) {
             c.dx = c.dy = 0f;
+            if (c.away) {
+                c.away = false;
+                place(c.part);
+            }
             ZoharPadBridge.axis(c.axis, 0f);
             ZoharPadBridge.axis(c.axis + 1, 0f);
         } else if (c.kind == KIND_DPAD)
@@ -918,7 +1046,9 @@ public final class TouchControls extends View {
         switch (action) {
         case MotionEvent.ACTION_DOWN:
         case MotionEvent.ACTION_POINTER_DOWN: {
-            final Control c = at(event.getX(index), event.getY(index));
+            Control c = at(event.getX(index), event.getY(index));
+            if (c == null)
+                c = floatingStick(event.getX(index), event.getY(index));
             if (c == null) {
                 // A first finger beside every control goes on to the program.
                 if (action == MotionEvent.ACTION_DOWN)
@@ -957,8 +1087,17 @@ public final class TouchControls extends View {
 
     // ---- Drawing ----
 
-    private static int argb(int alpha, int rgb) {
-        return (alpha << 24) | rgb;
+    /** The alpha of the paint under a shader (shade): what it was from the control drawn before, when nothing set it. */
+    private static final int SHADED = 0xB0;
+
+    private int argb(int alpha, int rgb) {
+        return (Math.round(alpha * mOpacity) << 24) | rgb;
+    }
+
+    /** Fills with a shader. The paint's own alpha counts too, and would else be the one of what was drawn before. */
+    private void shade(Shader shader, int alpha) {
+        mFill.setAlpha(alpha);
+        mFill.setShader(shader);
     }
 
     /** A line drawn twice: wide and faint below, thin and bright above, as light that spreads. */
@@ -990,10 +1129,10 @@ public final class TouchControls extends View {
             canvas.drawArc(mRect, start + i * 360f / parts + gapDegrees / 2, sweep, false, mLine);
     }
 
-    private void glass(Canvas canvas, float cx, float cy, float r, boolean pressed) {
-        mFill.setShader(new RadialGradient(cx, cy - r * 0.35f, r * 1.25f,
+    private void glass(Canvas canvas, float cx, float cy, float r, boolean pressed, int alpha) {
+        shade(new RadialGradient(cx, cy - r * 0.35f, r * 1.25f,
                 argb(pressed ? 0x9A : 0x52, pressed ? LIT : 0x12305E), argb(pressed ? 0x70 : 0x46, DEEP),
-                Shader.TileMode.CLAMP));
+                Shader.TileMode.CLAMP), alpha);
         canvas.drawCircle(cx, cy, r, mFill);
         mFill.setShader(null);
     }
@@ -1001,7 +1140,7 @@ public final class TouchControls extends View {
     private void drawFace(Canvas canvas, Control c) {
         final boolean pressed = c.pointer >= 0;
         final float u = mUnit;
-        glass(canvas, c.cx, c.cy, c.r * 0.88f, pressed);
+        glass(canvas, c.cx, c.cy, c.r * 0.88f, pressed, SHADED);
         glowCircle(canvas, c.cx, c.cy, c.r * 0.88f, CYAN, pressed ? 0xF0 : 0x8C, u * 0.24f);
         // An outer ring in three arcs, and a short mark toward the middle of the four.
         brokenRing(canvas, c.cx, c.cy, c.r * 1.06f, 3, 34f, c.symbol * 90f - 150f, CYAN, pressed ? 0xE0 : 0x58, u * 0.3f);
@@ -1037,7 +1176,7 @@ public final class TouchControls extends View {
     private void drawRound(Canvas canvas, Control c) {
         final boolean pressed = c.pointer >= 0;
         final float u = mUnit;
-        glass(canvas, c.cx, c.cy, c.r * 0.88f, pressed);
+        glass(canvas, c.cx, c.cy, c.r * 0.88f, pressed, SHADED);
         glowCircle(canvas, c.cx, c.cy, c.r * 0.88f, CYAN, pressed ? 0xF0 : 0x8C, u * 0.24f);
         mText.setColor(argb(pressed ? 0xFF : 0xC8, 0xD8F4FF));
         mText.setTextSize(c.r * 0.78f);
@@ -1060,8 +1199,8 @@ public final class TouchControls extends View {
         mPath.lineTo(ax + m * slant, bottom);
         mPath.lineTo(ax, bottom - slant);
         mPath.close();
-        mFill.setShader(new LinearGradient(0, top, 0, bottom, argb(pressed ? 0x9A : 0x58, pressed ? LIT : 0x12305E),
-                argb(pressed ? 0x70 : 0x46, DEEP), Shader.TileMode.CLAMP));
+        shade(new LinearGradient(0, top, 0, bottom, argb(pressed ? 0x9A : 0x58, pressed ? LIT : 0x12305E),
+                argb(pressed ? 0x70 : 0x46, DEEP), Shader.TileMode.CLAMP), SHADED);
         canvas.drawPath(mPath, mFill);
         mFill.setShader(null);
         glow(canvas, mPath, CYAN, pressed ? 0xF0 : 0x80, u * 0.24f);
@@ -1157,7 +1296,7 @@ public final class TouchControls extends View {
         }
         // The knob: glass, a ring, an inner ring in arcs that turns with the push, a point of light.
         final float kx = c.cx + c.dx * c.r * 0.58f, ky = c.cy + c.dy * c.r * 0.58f, kr = c.r * 0.47f;
-        glass(canvas, kx, ky, kr, pressed);
+        glass(canvas, kx, ky, kr, pressed, 0x2C);
         glowCircle(canvas, kx, ky, kr, CYAN, pressed ? 0xF0 : 0xA0, u * 0.28f);
         brokenRing(canvas, kx, ky, kr * 0.64f, 3, 40f, c.dx * 120f - 90f, CYAN, pressed ? 0xD0 : 0x70, u * 0.24f);
         mFill.setColor(argb(pressed ? 0xFF : 0xB0, 0xD8F4FF));
@@ -1182,8 +1321,8 @@ public final class TouchControls extends View {
         mPath.lineTo(left, top + h * 0.42f);
         mPath.lineTo(left, top + h * 0.20f);
         mPath.close();
-        mFill.setShader(new LinearGradient(0, top, 0, bottom, argb(lit ? 0xD0 : 0x60, 0xFFE9A8),
-                argb(lit ? 0xB0 : 0x48, 0xB8862B), Shader.TileMode.CLAMP));
+        shade(new LinearGradient(0, top, 0, bottom, argb(lit ? 0xD0 : 0x60, 0xFFE9A8),
+                argb(lit ? 0xB0 : 0x48, 0xB8862B), Shader.TileMode.CLAMP), SHADED);
         canvas.drawPath(mPath, mFill);
         mFill.setShader(null);
         glow(canvas, mPath, GOLD, lit ? 0xFF : 0x90, mUnit * 0.24f);
@@ -1259,9 +1398,14 @@ public final class TouchControls extends View {
         final boolean fading = mShown < 1f;
         if (fading)
             canvas.saveLayerAlpha(0, 0, getWidth(), getHeight(), Math.round(255 * mShown));
-        for (Control c : mControls)
-            if (c.kind == KIND_MENU || (!mMenuOpen && c.kind != KIND_MONITOR))
-                drawControl(canvas, c);
+        for (Control c : mControls) {
+            if (c.kind != KIND_MENU && (mMenuOpen || c.kind == KIND_MONITOR || c.part.hidden || c.part.opacity <= 0f))
+                continue;
+            // Over the settings it is the way back to the game, and clear.
+            mOpacity = mMenuOpen ? 1f : c.part.opacity;
+            drawControl(canvas, c);
+        }
+        mOpacity = 1f;
         if (fading)
             canvas.restore();
     }

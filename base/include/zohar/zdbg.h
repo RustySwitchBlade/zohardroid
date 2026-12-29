@@ -62,6 +62,8 @@ void zdbg_overlay_set_popups(ZdbgOverlay *o, const ZdbgPopup *popups, int count,
 #define ZDBG_PLACES 6
 void zdbg_overlay_set_indicators(ZdbgOverlay *o, const char *const *icons, int count, const ZdbgPopup *progress,
                                  const char *progress_icon, int indicator_place, int progress_place);
+/* How large the popups and the indicators are drawn, 1 for the usual size, 0.5 to 4. */
+void zdbg_overlay_set_popup_scale(ZdbgOverlay *o, float scale);
 /* The popups' fonts, TrueType files for the title and the line under it. Without them, or when a
  * file cannot be read, the overlay's own font is used. */
 void zdbg_overlay_set_popup_fonts(ZdbgOverlay *o, const char *title_path, const char *text_path);

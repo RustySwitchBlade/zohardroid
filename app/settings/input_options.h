@@ -84,6 +84,7 @@ struct InputOptions {
     ZcfgOption *keyboard_pad = nullptr;                         /* 0 pad 1, 1 pad 2, 2 none */
     ZcfgOption *pad_gamepad[ZI_PORTS] = {};                     /* "auto", "none" or a model */
     ZcfgOption *button_symbols = nullptr;                       /* INPUT_SYMBOLS_: the button symbols the games show */
+    ZcfgOption *touch_floating = nullptr;                       /* sticks that come to the finger; a phone's */
     ZcfgOption *touch_fade = nullptr;                           /* when the gamepad on the screen fades out; a phone's */
     ZcfgOption *swap_confirm = nullptr;                         /* bool: swap Cross and Circle inside the games */
     ZcfgOption *launcher_swap_confirm = nullptr;                /* bool: swap Confirm and Cancel in the launcher and settings */

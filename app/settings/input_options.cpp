@@ -248,6 +248,8 @@ void input_register_options(ZcfgRegistry *r, const char *settings_path, InputOpt
     now.description_key = "settings.input.touch_fade";
     o->touch_fade = zcfg_register_enum(r, "input.touch_fade", kTouchFadeDefault, kTouchFades,
                                        static_cast<int>(sizeof(kTouchFades) / sizeof(kTouchFades[0])), &now);
+    now.description_key = "settings.input.touch_floating";
+    o->touch_floating = zcfg_register_bool(r, "input.touch_floating", false, &now);
 #endif
     now.description_key = "settings.input.swap_confirm";
     o->swap_confirm = zcfg_register_bool(r, "input.swap_confirm", false, &now);
@@ -693,6 +695,10 @@ static void touch_fade_changed(void *user) {
     const InputRuntime *rt = static_cast<const InputRuntime *>(user);
     zp_touch_controls_fade(kTouchFadeSeconds[zcfg_get_int(rt->options->touch_fade)]);
 }
+
+static void touch_floating_changed(void *user) {
+    zp_touch_controls_floating(zcfg_get_bool(static_cast<const InputRuntime *>(user)->options->touch_floating));
+}
 #endif
 
 InputRuntime *input_start(InputOptions *o, int log, const std::string &game) {
@@ -707,6 +713,8 @@ InputRuntime *input_start(InputOptions *o, int log, const std::string &game) {
 #if defined(__ANDROID__)
     zcfg_on_change(o->touch_fade, touch_fade_changed, rt);
     touch_fade_changed(rt);
+    zcfg_on_change(o->touch_floating, touch_floating_changed, rt);
+    touch_floating_changed(rt);
 #endif
     zcfg_on_change(o->button_symbols, symbols_changed, rt);
     for (ZcfgOption *option : o->game_scheme)

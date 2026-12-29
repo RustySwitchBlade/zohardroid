@@ -305,6 +305,8 @@ void zp_touch_controls_menu(bool open);
 /* The seconds without a touch after which the gamepad on the screen (Android) fades out until the next one, 0 for
  * never. Does nothing elsewhere. */
 void zp_touch_controls_fade(int seconds);
+/* Whether the sticks of the gamepad on the screen (Android) come to where a finger lands. Does nothing elsewhere. */
+void zp_touch_controls_floating(bool on);
 /* Opens the screen on which the player moves and resizes the gamepad on the screen, over the program (Android).
  * False where there is none. */
 bool zp_touch_controls_edit(void);

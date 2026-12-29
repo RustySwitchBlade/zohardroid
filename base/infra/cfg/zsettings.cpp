@@ -101,6 +101,7 @@ const Place kPlaces[] = {
     {"achievements.indicator_position", "achievements", "show"},
     {"achievements.progress", "achievements", "show"},
     {"achievements.progress_position", "achievements", "show"},
+    {"achievements.size", "achievements", "show"},
     {"achievements.sound", "achievements", "show"},
 };
 
@@ -161,6 +162,7 @@ const EnableRule kEnableRules[] = {
     {"achievements.indicator_position", "achievements.indicators", "true"},
     {"achievements.progress", "achievements.enabled", "true"},
     {"achievements.progress_position", "achievements.progress", "true"},
+    {"achievements.size", "achievements.enabled", "true"},
     {"achievements.sound", "achievements.popups", "true"},
 };
 

@@ -31,8 +31,9 @@ struct AchievementIndicators {
 /* Queues one; it shows as soon as there is room for it. */
 void achievement_popup_add(const AchievementPopup &popup, bool sound_on);
 /* Hands the overlay what shows now: the popups at the place achievements.popup_position names, and
- * the indicators. Every turn. */
-void achievement_popup_turn(ZdbgOverlay *overlay, uint64_t now_ns, int place, const AchievementIndicators &indicators);
+ * the indicators, all of them scale times their usual size. Every turn. */
+void achievement_popup_turn(ZdbgOverlay *overlay, uint64_t now_ns, int place, float scale,
+                            const AchievementIndicators &indicators);
 void achievement_popup_clear(void);
 
 #endif

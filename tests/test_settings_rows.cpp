@@ -502,7 +502,7 @@ int main(int argc, char **argv) {
             }
             settings_row_reset(&s, row);
         }
-        ZTEST_CHECK_EQ(stepped_rows, 7);
+        ZTEST_CHECK_EQ(stepped_rows, 8);
         settings_row_step(&s, ach_popups, -1);
         ZTEST_CHECK(!settings_row_enabled(&s, ach_pos));
         ZTEST_CHECK(!settings_row_enabled(&s, ach_sound));
