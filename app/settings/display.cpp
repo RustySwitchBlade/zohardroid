@@ -239,7 +239,7 @@ void display_faster_drawing(const DisplayOptions &options) {
               "ZOHAR_SOFT_LAYERS", "ZOHAR_COPY_DRAWS", "ZOHAR_KEEP_FRAMEBUFFERS", "ZOHAR_ROW_JOBS", "ZOHAR_ROW_LONE",
               "ZOHAR_PLAIN_STREAMS", "ZOHAR_SOFT_PAIRS", "ZOHAR_SOFT_RUN", "ZOHAR_RUN_EDGES", "ZOHAR_SHORT_FOG",
               "ZOHAR_SPARE_COPIES", "ZOHAR_DROP_OUTSIDE", "ZOHAR_SMALL_TARGET", "ZOHAR_NEAR_BLUR", "ZOHAR_ROW_JOINS",
-              "ZOHAR_AUX_FIRST", "ZOHAR_DROP_UNSEEN",
+              "ZOHAR_AUX_FIRST", "ZOHAR_DROP_UNSEEN", "ZOHAR_KEPT_ROWS",
               "ZOHAR_NO_DEPTH_FEATHER"})
             setenv(way, "0", 0);
 #else

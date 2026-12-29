@@ -32,7 +32,7 @@ bool strip_outside(const ZrGpuVertex *v, uint32_t count, float right, float bott
     return all != 0;
 }
 
-struct RowJob {
+struct RowJob : RowResult {
     /* What the computation reads. */
     StageInput in;
     RunPrepare prepare;
@@ -52,15 +52,13 @@ struct RowJob {
     const Block *block = nullptr;
     const ZrModel *model = nullptr;
     int bone_count = 0;
-    /* What the computation gives. */
-    std::vector<ZrGpuVertex> device, second;
-    std::vector<uint32_t> triangles; /* corners, 3 per triangle */
-    std::vector<uint32_t> begins;    /* where the triangles of each drawn strip begin */
-    std::vector<RowPart> parts;      /* the drawn strips */
-    size_t corners = 0;
-    uint32_t drawn = 0, rejected = 0, culled = 0, bad_joints = 0, by_four = 0;
-    int first_low = 255, first_high = 0, alpha_low = 255, alpha_high = 0;
+    /* What the computation gives, beside the RowResult. */
+    std::vector<RowPart> parts; /* the drawn strips */
     std::atomic<bool> done{false};
+    /* What the pictures before gave for the same inputs: drawn in place of a computation, or compared with one
+     * (kept_check_on). keep: where the result goes for the pictures after this one, or null. */
+    const RowResult *kept = nullptr, *expected = nullptr;
+    std::unique_ptr<RowResult> *keep = nullptr;
 };
 
 /* four_colors for the strips that are drawn: for those that lie one after another at once. */
@@ -330,22 +328,22 @@ bool darkens_once(const ZrState &state, int vertex_high) {
 }
 
 /* Draws a computed row into the frame. */
-void emit_row(ZrFrame *f, Scene &scene, RowJob &job) {
+void emit_row(ZrFrame *f, Scene &scene, const RowJob &job, const RowResult &out) {
     ZrSceneStats &stats = scene.stats;
     ZrSceneItemRecord *record = job.record >= 0 ? &scene.records[static_cast<size_t>(job.record)] : nullptr;
     const PreparedRun &pr = *job.run;
-    const uint32_t triangles_in = job.count - 2 * job.strips, drawn = job.drawn;
-    stats.vertices_by_four += job.by_four;
-    stats.triangles_rejected += job.rejected;
-    stats.triangles_culled += job.culled;
-    stats.triangles_out += triangles_in - job.rejected - job.culled;
+    const uint32_t triangles_in = job.count - 2 * job.strips, drawn = out.drawn;
+    stats.vertices_by_four += out.by_four;
+    stats.triangles_rejected += out.rejected;
+    stats.triangles_culled += out.culled;
+    stats.triangles_out += triangles_in - out.rejected - out.culled;
     if (record)
-        record->triangles_out += triangles_in - job.rejected - job.culled;
-    if (job.bad_joints && first_report(kReportBadJoint, static_cast<uint32_t>(job.family)))
+        record->triangles_out += triangles_in - out.rejected - out.culled;
+    if (out.bad_joints && first_report(kReportBadJoint, static_cast<uint32_t>(job.family)))
         zlog_write(log_channel(), ZLOG_WARN,
                    "'%s' of '%s' has %u joint references beyond the %d bone matrices of its item: they were left "
                    "out of the sums",
-                   job.block->info.name, job.model->info.name, job.bad_joints, job.bone_count);
+                   job.block->info.name, job.model->info.name, out.bad_joints, job.bone_count);
     if (!drawn)
         return;
     if (record)
@@ -360,7 +358,7 @@ void emit_row(ZrFrame *f, Scene &scene, RowJob &job) {
     const ZrState &over = pr.second_state;
     const bool covers = state.alpha_test == ZR_ATEST_ALWAYS && state.depth_write && state.depth_test == ZR_DEPTH_GEQUAL &&
                         state.mask_test == ZR_MASKTEST_NONE && (state.color_mask & ZR_WRITE_RGB) == ZR_WRITE_RGB &&
-                        (state.blend == ZR_BLEND_NONE || zr_frame_scene_opaque(&state, job.first_low, job.first_high));
+                        (state.blend == ZR_BLEND_NONE || zr_frame_scene_opaque(&state, out.first_low, out.first_high));
     /* A second strip without an alpha test draws every pixel that its first one drew, so that the nearest strip has the
      * last word on the color, the alpha and the mask in either order. One with a test may leave a pixel of the
      * strip before with what a strip behind it wrote there: only the color may be written then. */
@@ -369,30 +367,30 @@ void emit_row(ZrFrame *f, Scene &scene, RowJob &job) {
                             (over.alpha_fail == ZR_AFAIL_KEEP && over.mask_write == ZR_MASK_KEEP &&
                              (!(over.color_mask & ZR_WRITE_A) || (state.color_mask & ZR_WRITE_A))));
     static const bool joins = zr_phone_way("ZOHAR_ROW_JOINS");
-    const bool unseen = joins && second_strip && first_unseen(state, over, job.first_high);
+    const bool unseen = joins && second_strip && first_unseen(state, over, out.first_high);
     const bool together = (one_draw && (!second_strip || (covers && lies_over))) || unseen ||
-                          (joins && !second_strip && darkens_once(state, job.first_high));
+                          (joins && !second_strip && darkens_once(state, out.first_high));
     const uint32_t parts = together ? 1 : drawn;
     if (job.strips > 1) {
         stats.rows++;
         stats.rows_apart += together ? 0 : 1;
     }
     zr_frame_scene_item(f, job.record, job.family);
-    const uint32_t *corners = job.triangles.data();
+    const uint32_t *corners = out.triangles.data();
     if (unseen) {
         zr_frame_scene_surface_outputs(f, false);
         zr_frame_scene_reflect(f, 0);
         zr_frame_scene_contact(f, 0);
         zr_frame_scene_lighting_number(f, 0);
         zr_frame_scene_state(f, &over);
-        zr_frame_scene_row(f, job.second.data(), corners, static_cast<uint32_t>(job.corners), nullptr);
+        zr_frame_scene_row(f, out.second.data(), corners, static_cast<uint32_t>(out.corners), nullptr);
         stats.draws += drawn;
         (pr.reflect ? stats.reflection_strips : stats.highlight_strips) += drawn;
         return;
     }
     for (uint32_t k = 0; k < parts; k++) {
-        const size_t begin = together ? 0 : job.begins[k];
-        const size_t end = together || k + 1 == drawn ? job.corners : job.begins[k + 1];
+        const size_t begin = together ? 0 : out.begins[k];
+        const size_t end = together || k + 1 == drawn ? out.corners : out.begins[k + 1];
         zr_frame_scene_state(f, &state);
         zr_frame_scene_surface_outputs(f, job.surface_outputs);
         zr_frame_scene_reflect(f, pr.reflect_share);
@@ -400,9 +398,9 @@ void emit_row(ZrFrame *f, Scene &scene, RowJob &job) {
         zr_frame_scene_texture_levels(f, &job.levels);
         bool layered = false;
         if (second_strip)
-            layered = zr_frame_scene_second(f, &over, 0, job.alpha_low, job.alpha_high, job.first_low, job.first_high);
-        zr_frame_scene_row(f, job.device.data(), corners + begin, static_cast<uint32_t>(end - begin),
-                           layered ? job.second.data() : nullptr);
+            layered = zr_frame_scene_second(f, &over, 0, out.alpha_low, out.alpha_high, out.first_low, out.first_high);
+        zr_frame_scene_row(f, out.device.data(), corners + begin, static_cast<uint32_t>(end - begin),
+                           layered ? out.second.data() : nullptr);
         zr_frame_scene_texture_levels(f, nullptr);
         zr_frame_scene_second(f, nullptr, 0);
         zr_frame_scene_surface_outputs(f, false);
@@ -415,12 +413,31 @@ void emit_row(ZrFrame *f, Scene &scene, RowJob &job) {
                 stats.second_layers += draws;
             } else {
                 zr_frame_scene_state(f, &over);
-                zr_frame_scene_row(f, job.second.data(), corners + begin, static_cast<uint32_t>(end - begin), nullptr);
+                zr_frame_scene_row(f, out.second.data(), corners + begin, static_cast<uint32_t>(end - begin), nullptr);
                 stats.draws += draws;
             }
             (pr.reflect ? stats.reflection_strips : stats.highlight_strips) += draws;
         }
     }
+}
+
+/* ZOHAR_KEPT_CHECK=1: rows with a kept result are computed all the same and compared with it. For tests. */
+bool kept_check_on() {
+    static const bool on = [] {
+        const char *value = std::getenv("ZOHAR_KEPT_CHECK");
+        return value && value[0] == '1';
+    }();
+    return on;
+}
+void kept_check(const RowJob &job, bool second_strip) {
+    static uint64_t checked = 0, wrong = 0;
+    checked++;
+    if (!row_same(job, *job.expected, second_strip) && wrong++ == 0)
+        zlog_write(log_channel(), ZLOG_ERROR, "a kept row of '%s' of '%s' differs from one computed again",
+                   job.block->info.name, job.model->info.name);
+    if (checked % 50000 == 0)
+        zlog_write(log_channel(), ZLOG_INFO, "kept rows: %llu checked, %llu wrong", static_cast<unsigned long long>(checked),
+                   static_cast<unsigned long long>(wrong));
 }
 
 /* The rows that wait, for the one frame that is being given items. Only the thread that builds the frame calls it. */
@@ -486,6 +503,11 @@ class RowJobs {
         job.done.store(false, std::memory_order_relaxed);
         /* Only where the vertex stage runs on the processor. */
         const bool now = !waits || scene_->card_mode != ZR_VERTEX_STAGE_PRECISE;
+        /* A kept row with none before it is drawn at once. */
+        if (job.kept && empty()) {
+            draw_kept(job);
+            return;
+        }
         if (!now && helpers_ < 0)
             start_helpers();
         queued_++;
@@ -520,7 +542,36 @@ class RowJobs {
         scene_->stats.row_settles++;
     }
 
+    bool empty() const {
+        return queued_ == drawn_;
+    }
+
   private:
+    static void note_result(const RowJob &job) {
+        const bool second_strip = job.two_strips || job.run->reflect || job.run->six_second;
+        if (job.expected)
+            kept_check(job, second_strip);
+        if (job.keep && kept_bytes < kKeptMost) {
+            *job.keep = row_copy(job, second_strip);
+            kept_bytes += row_bytes(**job.keep);
+        }
+    }
+
+    /* The item is the frame's present one, and no row waits. */
+    void draw_kept(const RowJob &job) {
+        const bool mode = zrt_float_mode_active();
+        std::fenv_t before;
+        if (!mode) {
+            std::fegetenv(&before);
+            zrt_float_mode_enter();
+        }
+        drawing_ = true;
+        emit_row(frame_, *scene_, job, *job.kept);
+        drawing_ = false;
+        if (!mode)
+            std::fesetenv(&before);
+    }
+
     static constexpr uint32_t kJobs = 16;
     static constexpr uint32_t kWorthACall = 3; /* rows */
 
@@ -531,7 +582,8 @@ class RowJobs {
             if (!taken_.compare_exchange_weak(next, next + 1, std::memory_order_acq_rel, std::memory_order_acquire))
                 continue;
             RowJob &job = jobs_[next % kJobs];
-            compute_row(work, job);
+            if (!job.kept)
+                compute_row(work, job);
             job.done.store(true, std::memory_order_seq_cst);
             if (waiting_.load(std::memory_order_seq_cst)) {
                 { std::lock_guard<std::mutex> lock(mutex_); }
@@ -570,7 +622,9 @@ class RowJobs {
         int32_t item = -1;
         int family = -1;
         zr_frame_scene_item_now(f, &item, &family);
-        emit_row(f, *scene_, job);
+        emit_row(f, *scene_, job, job.kept ? *job.kept : job);
+        if (job.keep || job.expected)
+            note_result(job);
         zr_frame_scene_item(f, item, family);
         drawing_ = false;
         if (++drawn_ != queued_) {
