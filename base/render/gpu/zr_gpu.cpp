@@ -906,12 +906,8 @@ WGPUBindGroup texture_group(ZrGpuDevice *d, ZrGpuTexture *t, int sampler) {
     return t->bind_groups[sampler];
 }
 
-static bool no_srgb_view() { /* TEST LINE no_srgb_view */
-    static const bool none = std::getenv("ZOHAR_NO_SRGB_VIEW") != nullptr;
-    return none;
-}
 WGPUTextureView srgb_view_of(ZrGpuTexture *t) {
-    if (no_srgb_view() || !t || t->format != ZR_GPU_FORMAT_RGBA8 || !(t->usage & ZR_GPU_USAGE_SAMPLED) ||
+    if (!t || t->format != ZR_GPU_FORMAT_RGBA8 || !(t->usage & ZR_GPU_USAGE_SAMPLED) ||
         (t->usage & ZR_GPU_USAGE_STORAGE))
         return nullptr;
     if (!t->srgb_view) {
@@ -5571,7 +5567,7 @@ ZrGpuTexture *zr_gpu_texture_create_levels(ZrGpuDevice *d, int width, int height
     if (usage & ZR_GPU_USAGE_STORAGE)
         desc.usage |= WGPUTextureUsage_StorageBinding;
     const WGPUTextureFormat srgb_view_fmt = WGPUTextureFormat_RGBA8UnormSrgb;
-    if (format == ZR_GPU_FORMAT_RGBA8 && (usage & ZR_GPU_USAGE_SAMPLED) && !(usage & ZR_GPU_USAGE_STORAGE) && !no_srgb_view()) {
+    if (format == ZR_GPU_FORMAT_RGBA8 && (usage & ZR_GPU_USAGE_SAMPLED) && !(usage & ZR_GPU_USAGE_STORAGE)) {
         desc.viewFormatCount = 1;
         desc.viewFormats = &srgb_view_fmt;
     }
