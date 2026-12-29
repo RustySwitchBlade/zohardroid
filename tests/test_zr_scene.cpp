@@ -1548,6 +1548,83 @@ void surface_outputs(ZrModel *model, ZrTextureSet *set, ZrModel *fmodel, ZrTextu
 
 /* ---- Lighting per pixel ---- */
 
+/* A frame whose only extra output is the color before light, as under the occlusion: strips are joined into rows then, in
+ * the ways of phones (ZOHAR_BASE_ROWS). The picture and that output are those of a frame that has every output, whose strips
+ * are drawn one by one. And a 2D draw after a row is no draw of the scene's: kept for the next frame, it is there. */
+void base_color_alone(ZrModel *model, ZrTextureSet *set, ZrModel *fmodel, ZrTextureSet *fset) {
+    const int all = (1 << ZR_GPU_OUTPUT_KINDS) - 1, others = all & ~(1 << ZR_GPU_OUTPUT_BASE_COLOR);
+    if (!zr_gpu_outputs_supported(zr_context_gpu(ctx), all))
+        return;
+    const int stage_before = zr_scene_vertex_stage(ctx);
+    zr_scene_set_vertex_stage(ctx, ZR_VERTEX_STAGE_PRECISE, 0);
+    ZrViewParams view = pixel_view();
+    float scaled[16], below[16], textured_at[16];
+    identity(scaled);
+    scaled[0] = 2;
+    scaled[12] = 10;
+    scaled[13] = 20;
+    identity(below);
+    below[13] = 230;
+    identity(textured_at);
+    textured_at[12] = 150;
+    textured_at[13] = 120;
+    ZrLightParams lights = {};
+    lights.direction[0][2] = 1;
+    lights.color[0][0] = lights.color[0][1] = lights.color[0][2] = 0.5f;
+    lights.ambient[0] = lights.ambient[1] = lights.ambient[2] = 0.25f;
+    ZrState state;
+    zr_state_default(&state);
+    const Zr2dVertex corners[2] = {{440 * 16, 20 * 16, 0, 0x80204080u, 0, 0, 1, 255}, {500 * 16, 80 * 16, 0, 0x80204080u, 1, 1, 1, 255}};
+    OutputPicture base[2];
+    std::vector<uint8_t> picture[2];
+    for (int alone = 0; alone < 2; alone++) {
+        if (alone)
+            zr_context_outputs_release(ctx, others);
+        ZrFrame *f = begin_frame();
+        zr_scene_begin_view(f, &view);
+        auto draw = [&](ZrModel *m, ZrTextureSet *t, uint32_t block, const float *part, const ZrLightParams *light) {
+            ZrDrawItem it;
+            zr_draw_item_default(&it, m, t, block);
+            it.part_matrix = part;
+            it.lights = light;
+            it.state.depth_write = 1;
+            it.multiply_color[0] = it.multiply_color[1] = 0.5f;
+            zr_scene_draw(f, &it, 1);
+        };
+        draw(fmodel, fset, kSlant, scaled, &lights);
+        draw(fmodel, fset, kPointMap, below, nullptr);
+        draw(model, set, kBlockTwoMaterials, nullptr, nullptr);
+        draw(model, set, kBlockScroll, textured_at, nullptr);
+        /* The sprite settles the rows, and is kept for the frame after it. */
+        zr_frame_keep_begin(f);
+        zr_2d_set_state(f, &state);
+        zr_2d_sprite(f, corners);
+        zr_frame_keep_end(f, 5);
+        zr_scene_end_view(f);
+        zr_frame_submit(f);
+        read();
+        picture[alone] = pixels;
+        base[alone] = read_output(ZR_GPU_OUTPUT_BASE_COLOR);
+        ZTEST_CHECK(near(470, 50, 0x80, 0x40, 0x20));
+        f = begin_frame();
+        zr_frame_keep_replay(f, 5);
+        zr_frame_submit(f);
+        read();
+        ZTEST_CHECK(near(470, 50, 0x80, 0x40, 0x20));
+        ZTEST_CHECK(background(300, 300));
+    }
+    ZTEST_CHECK(picture[0] == picture[1]);
+    ZTEST_CHECK(base[0].data == base[1].data);
+    /* The output has the surfaces, and each its class. */
+    size_t written = 0;
+    for (size_t k = 3; k < base[1].data.size(); k += 4)
+        written += base[1].data[k] != 0;
+    ZTEST_CHECK(base[1].bytes == 4 && written > 1000);
+    zr_context_outputs_ask(ctx, others);
+    zr_context_keep_clear(ctx, 5);
+    zr_scene_set_vertex_stage(ctx, stage_before, 0);
+}
+
 /* The same lit quads in both lighting modes, under one directional light of 0.9 along z and an
  * ambient of 0.1, on every stage. A flat quad with one normal: the vertex stage's light is the same
  * at every vertex, so the two pictures differ by the cut of the vertices' colors to whole numbers
@@ -3997,6 +4074,7 @@ int main(int argc, char **argv) {
         motion_vectors(fmodel, map_set);
         surface_streams(fmodel, map_set, fb);
         surface_outputs(model, set, fmodel, map_set);
+        base_color_alone(model, set, fmodel, map_set);
         pixel_lighting(fmodel, map_set);
         shadows(fmodel, map_set);
 

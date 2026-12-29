@@ -28,7 +28,7 @@ constexpr size_t kChunk = 256 * 1024;
 constexpr size_t kEnd = aligned(sizeof(Header)) + aligned(sizeof(Chunk));
 constexpr uint32_t kWorthACall = 48; /* the weight of the calls that a sleeping thread is woken for */
 
-thread_local bool t_queue_thread = false, t_never_waits = false;
+thread_local bool t_queue_thread = false, t_never_waits = false, t_directly = false;
 std::atomic<bool> g_on{false};
 
 class Queue {
@@ -252,7 +252,14 @@ uint64_t g_scene_logic = 0; /* of the queue's thread */
 } // namespace
 
 bool takes() {
-    return g_on.load(std::memory_order_relaxed) && !t_queue_thread && zrt_coop_current() >= 0;
+    return g_on.load(std::memory_order_relaxed) && !t_queue_thread && !t_directly && zrt_coop_current() >= 0;
+}
+
+Directly::Directly() : before_(t_directly) {
+    t_directly = true;
+}
+Directly::~Directly() {
+    t_directly = before_;
 }
 
 bool on_thread() {

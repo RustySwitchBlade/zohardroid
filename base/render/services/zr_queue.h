@@ -38,6 +38,18 @@ constexpr size_t aligned(size_t bytes) {
 
 /* Whether the queue is on and the calling thread's drawing calls go into it. */
 bool takes();
+/* While one of these lives, the calling thread's drawing calls are carried out at once though the queue is on: for work
+ * of the renderer's own on a game's thread, after finish. */
+class Directly {
+  public:
+    Directly();
+    ~Directly();
+    Directly(const Directly &) = delete;
+    Directly &operator=(const Directly &) = delete;
+
+  private:
+    bool before_;
+};
 /* Whether the calling thread is the queue's. */
 bool on_thread();
 

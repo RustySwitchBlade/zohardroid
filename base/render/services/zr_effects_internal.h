@@ -29,6 +29,9 @@ bool zr_frame_wants_motion(const ZrFrame *f);
  * surface (ZrGpuSurface): an extra output, the reflections, the materials or a debug view. The lighting per pixel and
  * the dynamic shadows read it too, which the scene knows itself. */
 bool zr_frame_wants_surface(const ZrFrame *f);
+/* Whether that is the color before light alone (ZR_GPU_OUTPUT_BASE_COLOR): the occlusion, the glow and the depth of field
+ * ask for no more. */
+bool zr_frame_wants_base_only(const ZrFrame *f);
 
 /* zr_effects.cpp: notes the camera of a scene view begun in the frame, as the camera the next
  * frame's world effects find as the one before (zr_effect_previous_view). */

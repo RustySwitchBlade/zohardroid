@@ -6,6 +6,7 @@
 /* What the computation of a row gives (compute_row). */
 struct RowResult {
     std::vector<ZrGpuVertex> device, second;
+    std::vector<uint32_t> bases;     /* the colors before light of the vertices (base_color), where the row has them */
     std::vector<uint32_t> triangles; /* corners, 3 per triangle */
     std::vector<uint32_t> begins;    /* where the triangles of each drawn strip begin */
     size_t corners = 0;
@@ -20,16 +21,18 @@ size_t row_vertices(const RowResult &r) {
 
 size_t row_bytes(const RowResult &r) {
     return sizeof(RowResult) + (r.device.capacity() + r.second.capacity()) * sizeof(ZrGpuVertex) +
-           (r.triangles.capacity() + r.begins.capacity()) * sizeof(uint32_t);
+           (r.bases.capacity() + r.triangles.capacity() + r.begins.capacity()) * sizeof(uint32_t);
 }
 
 /* A copy without the room that the work arrays have beyond the result. */
-std::unique_ptr<RowResult> row_copy(const RowResult &r, bool second_strip) {
+std::unique_ptr<RowResult> row_copy(const RowResult &r, bool second_strip, bool bases) {
     auto copy = std::make_unique<RowResult>();
     const auto vertices = static_cast<std::ptrdiff_t>(row_vertices(r));
     copy->device.assign(r.device.begin(), r.device.begin() + vertices);
     if (second_strip && vertices)
         copy->second.assign(r.second.begin(), r.second.begin() + vertices);
+    if (bases && vertices)
+        copy->bases.assign(r.bases.begin(), r.bases.begin() + vertices);
     copy->triangles.assign(r.triangles.begin(), r.triangles.begin() + static_cast<std::ptrdiff_t>(r.corners));
     copy->begins.assign(r.begins.begin(), r.begins.begin() + static_cast<std::ptrdiff_t>(r.drawn));
     copy->corners = r.corners;
@@ -46,7 +49,7 @@ std::unique_ptr<RowResult> row_copy(const RowResult &r, bool second_strip) {
 }
 
 /* Whether two results draw the same: every byte that emit_row reads. */
-bool row_same(const RowResult &a, const RowResult &b, bool second_strip) {
+bool row_same(const RowResult &a, const RowResult &b, bool second_strip, bool bases) {
     const size_t vertices = row_vertices(a);
     if (a.corners != b.corners || a.drawn != b.drawn || a.rejected != b.rejected || a.culled != b.culled ||
         a.bad_joints != b.bad_joints || a.by_four != b.by_four || a.first_low != b.first_low ||
@@ -56,7 +59,8 @@ bool row_same(const RowResult &a, const RowResult &b, bool second_strip) {
     return !vertices || (std::memcmp(a.triangles.data(), b.triangles.data(), a.corners * sizeof(uint32_t)) == 0 &&
                          std::memcmp(a.begins.data(), b.begins.data(), a.drawn * sizeof(uint32_t)) == 0 &&
                          std::memcmp(a.device.data(), b.device.data(), vertices * sizeof(ZrGpuVertex)) == 0 &&
-                         (!second_strip || std::memcmp(a.second.data(), b.second.data(), vertices * sizeof(ZrGpuVertex)) == 0));
+                         (!second_strip || std::memcmp(a.second.data(), b.second.data(), vertices * sizeof(ZrGpuVertex)) == 0) &&
+                         (!bases || std::memcmp(a.bases.data(), b.bases.data(), vertices * sizeof(uint32_t)) == 0));
 }
 
 /* The memory of all kept results, and the most they may take: more items are then computed as ever. */

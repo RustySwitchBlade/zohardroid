@@ -6227,14 +6227,27 @@ bool zr_frame_card_continue(ZrFrame *f, uint32_t first_index, uint32_t count) {
 }
 
 void zr_frame_scene_row(ZrFrame *f, const ZrGpuVertex *vertices, const uint32_t *indices, uint32_t index_count,
-                        const ZrGpuVertex *second) {
+                        const ZrGpuVertex *second, const uint32_t *bases) {
     if (index_count < 3)
         return;
     /* The corners of a row rise from the first triangle's first to the last one's last. */
     const uint32_t low = indices[0], count = indices[index_count - 1] - low + 1;
     const uint32_t first_vertex = static_cast<uint32_t>(f->vertices.size());
     f->vertices.insert(f->vertices.end(), vertices + low, vertices + low + count);
-    f->emit_surface = false;
+    /* What the extra outputs know of the vertices, as in indexed_draw: the color before light, and zeros for the rest,
+     * which nothing reads (zr_frame_wants_base_only). */
+    f->emit_surface = bases != nullptr;
+    if (bases) {
+        f->surface.resize(f->vertices.size());
+        ZrGpuSurface *s = f->surface.data() + first_vertex;
+        for (uint32_t i = 0; i < count; i++)
+            std::memcpy(s[i].base_color, &bases[low + i], sizeof(s[i].base_color));
+        std::pair<uint32_t, uint32_t> *last = f->surface_ranges.empty() ? nullptr : &f->surface_ranges.back();
+        if (last && last->first + last->second == first_vertex)
+            last->second += count;
+        else
+            f->surface_ranges.emplace_back(first_vertex, count);
+    }
     if (second && f->second_on) {
         f->seconds.resize(f->vertices.size());
         std::memcpy(f->seconds.data() + first_vertex, second + low, sizeof(ZrGpuVertex) * count);
@@ -6262,7 +6275,7 @@ void zr_frame_scene_row(ZrFrame *f, const ZrGpuVertex *vertices, const uint32_t 
         out[i] = indices[i] + shift;
     f->emit_scene = true;
     emit(f, ZR_TOPOLOGY_TRIANGLES, static_cast<uint32_t>(first), index_count, true, first_vertex, count);
-    f->emit_scene = false;
+    f->emit_scene = f->emit_surface = false;
 }
 
 void zr_frame_convert(const Zr2dVertex *v, ZrGpuVertex *out) {
@@ -6289,6 +6302,11 @@ bool zr_frame_wants_surface(const ZrFrame *f) {
     /* The reflections ask in the middle of the frame, for all of it (zr_frame_reflections). */
     return f && (f->outputs_wanted != 0 || f->picture.reflections || f->picture.materials == ZR_MATERIALS_PBR ||
                  f->views_level != zr_views::kNone);
+}
+
+bool zr_frame_wants_base_only(const ZrFrame *f) {
+    return f && f->outputs_wanted == 1 << ZR_GPU_OUTPUT_BASE_COLOR && !f->picture.reflections &&
+           f->picture.materials != ZR_MATERIALS_PBR && f->views_level == zr_views::kNone;
 }
 
 bool zr_frame_wants_motion(const ZrFrame *f) {

@@ -48,6 +48,7 @@ struct RowJob : RowResult {
     int family = 0;
     int32_t record = -1;
     bool surface_outputs = false;
+    bool with_bases = false; /* the extra outputs read the color before light: computed too, and drawn with */
     ZrGpuTextureLevels levels = {};
     const Block *block = nullptr;
     const ZrModel *model = nullptr;
@@ -251,6 +252,24 @@ void compute_row(StageWork &work, RowJob &job) {
     job.corners = static_cast<size_t>(end_of - corners);
     if (colors_wait && job.drawn)
         row_colors(kind, in, program, count, flags, device, highlight, job.parts, held);
+    /* The color before light of the vertices that are handed on, at the places they get below. A vertex outside the clip
+     * volume has none, as in stage_surface: it is never drawn. */
+    if (job.with_bases && job.drawn) {
+        room(job.bases);
+        const auto fill = [&](uint32_t *to, uint32_t from, uint32_t vertices) {
+            for (uint32_t i = from; i < from + vertices; i++)
+                *to++ = flags[i] & 1u ? 0u : base_color(in, i);
+        };
+        if (job.drops && held < count) {
+            uint32_t *to = job.bases.data();
+            for (const RowPart &part : job.parts) {
+                fill(to, part.from, part.count);
+                to += part.count;
+            }
+        } else {
+            fill(job.bases.data(), 0, count);
+        }
+    }
     /* The vertices of the drawn strips move together, so that no others are handed on. */
     uint32_t left = count;
     if (job.drops && job.drawn && held < count) {
@@ -377,13 +396,14 @@ void emit_row(ZrFrame *f, Scene &scene, const RowJob &job, const RowResult &out)
     }
     zr_frame_scene_item(f, job.record, job.family);
     const uint32_t *corners = out.triangles.data();
+    const uint32_t *bases = job.with_bases ? out.bases.data() : nullptr;
     if (unseen) {
         zr_frame_scene_surface_outputs(f, false);
         zr_frame_scene_reflect(f, 0);
         zr_frame_scene_contact(f, 0);
         zr_frame_scene_lighting_number(f, 0);
         zr_frame_scene_state(f, &over);
-        zr_frame_scene_row(f, out.second.data(), corners, static_cast<uint32_t>(out.corners), nullptr);
+        zr_frame_scene_row(f, out.second.data(), corners, static_cast<uint32_t>(out.corners), nullptr, bases);
         stats.draws += drawn;
         (pr.reflect ? stats.reflection_strips : stats.highlight_strips) += drawn;
         return;
@@ -400,7 +420,7 @@ void emit_row(ZrFrame *f, Scene &scene, const RowJob &job, const RowResult &out)
         if (second_strip)
             layered = zr_frame_scene_second(f, &over, 0, out.alpha_low, out.alpha_high, out.first_low, out.first_high);
         zr_frame_scene_row(f, out.device.data(), corners + begin, static_cast<uint32_t>(end - begin),
-                           layered ? out.second.data() : nullptr);
+                           layered ? out.second.data() : nullptr, bases);
         zr_frame_scene_texture_levels(f, nullptr);
         zr_frame_scene_second(f, nullptr, 0);
         zr_frame_scene_surface_outputs(f, false);
@@ -413,7 +433,8 @@ void emit_row(ZrFrame *f, Scene &scene, const RowJob &job, const RowResult &out)
                 stats.second_layers += draws;
             } else {
                 zr_frame_scene_state(f, &over);
-                zr_frame_scene_row(f, out.second.data(), corners + begin, static_cast<uint32_t>(end - begin), nullptr);
+                zr_frame_scene_row(f, out.second.data(), corners + begin, static_cast<uint32_t>(end - begin), nullptr,
+                                   bases);
                 stats.draws += draws;
             }
             (pr.reflect ? stats.reflection_strips : stats.highlight_strips) += draws;
@@ -432,7 +453,7 @@ bool kept_check_on() {
 void kept_check(const RowJob &job, bool second_strip) {
     static uint64_t checked = 0, wrong = 0;
     checked++;
-    if (!row_same(job, *job.expected, second_strip) && wrong++ == 0)
+    if (!row_same(job, *job.expected, second_strip, job.with_bases) && wrong++ == 0)
         zlog_write(log_channel(), ZLOG_ERROR, "a kept row of '%s' of '%s' differs from one computed again",
                    job.block->info.name, job.model->info.name);
     if (checked % 50000 == 0)
@@ -531,6 +552,8 @@ class RowJobs {
     void settle(ZrFrame *f) {
         if (queued_ == drawn_ || f != frame_ || drawing_)
             return;
+        /* A game's thread comes here after zr_queue::finish, when rows of its last draws still wait. */
+        const zr_queue::Directly now;
         while (queued_ != drawn_)
             draw_first();
         scene_->stats.row_settles++;
@@ -560,7 +583,7 @@ class RowJobs {
         if (job.expected)
             kept_check(job, second_strip);
         if (job.keep && kept_bytes < kKeptMost) {
-            *job.keep = row_copy(job, second_strip);
+            *job.keep = row_copy(job, second_strip, job.with_bases);
             kept_bytes += row_bytes(**job.keep);
         }
     }

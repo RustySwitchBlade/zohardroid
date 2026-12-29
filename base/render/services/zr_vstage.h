@@ -546,9 +546,10 @@ bool zr_frame_card_continue(ZrFrame *f, uint32_t first_index, uint32_t count);
 /* convert of zr_frame.cpp: the device vertex of a 2D vertex. */
 void zr_frame_convert(const Zr2dVertex *v, ZrGpuVertex *out);
 /* zr_frame_scene_indexed with vertices that are the device's already: the triangles of a row of strips, whose corners rise
- * from the first triangle to the last, without a surface of the extra outputs. */
+ * from the first triangle to the last. bases: the color before light of each vertex (ZrGpuSurface.base_color), all that
+ * the extra outputs of such a frame read, or null. */
 void zr_frame_scene_row(ZrFrame *f, const ZrGpuVertex *vertices, const uint32_t *indices, uint32_t index_count,
-                        const ZrGpuVertex *second);
+                        const ZrGpuVertex *second, const uint32_t *bases);
 /* The item of the scene draws from now on, as zr_frame_scene_item set it. */
 void zr_frame_scene_item_now(const ZrFrame *f, int32_t *record, int *family);
 /* zr_scene.cpp: rows of strips can wait to be drawn (zr_scene_rows.inc), for the frame that zr_scene_rows_of names.

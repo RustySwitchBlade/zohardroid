@@ -1029,6 +1029,7 @@ struct Scene : StageWork {
     bool collect_records = false;
     bool want_motion = false;
     bool want_surface = true; /* the draws keep what their vertices say of their surface (zr_frame_wants_surface) */
+    bool want_bases = false;  /* of that, the color before light alone (zr_frame_wants_base_only), which rows give too */
 };
 
 /* -1 auto (follows zr_gpu_pass_timing_state(): on until pass timing is turned off), 0 off, 1 on. */
@@ -1166,6 +1167,10 @@ Scene *scene_of(ZrFrame *f) {
         scene->want_motion = zr_frame_wants_motion(f);
         scene->want_surface = scene->lighting != ZR_LIGHTING_VERTEX || scene->shadows != ZR_SHADOWS_ORIGINAL ||
                               zr_frame_wants_surface(f);
+        /* ZOHAR_BASE_ROWS: strips are joined (ZOHAR_STRIP_ROWS) under the occlusion and the glow as well. */
+        static const bool bases_on = zr_phone_way("ZOHAR_BASE_ROWS");
+        scene->want_bases = bases_on && scene->lighting == ZR_LIGHTING_VERTEX && scene->shadows == ZR_SHADOWS_ORIGINAL &&
+                            zr_frame_wants_base_only(f);
         scene->card_context = card;
         scene->sequence = frame_sequence.fetch_add(1) + 1;
         scene->logic = zr_queue::on_thread() ? zr_queue::scene_logic() : zrt_clock_frame_count();
@@ -5961,11 +5966,15 @@ void draw_item(ZrFrame *f, Scene &scene, const ZrDrawItem &item) {
      * with one command where that gives the same picture. A model of the original is thousands of strips of a dozen
      * vertices: on a slow processor, reading each one's set-up and handing it over was most of the time the stage took,
      * and with a second strip after each first one the card changed its state twice for each. Not where something is
-     * worked out or kept for every strip: the card's stage, the motion and the surface of the extra outputs, the light
-     * at each pixel, the shadows' records, the break-up, the check of the alpha ranges. Returns the strips taken. */
+     * worked out or kept for every strip: the card's stage, the motion and the surface of the extra outputs (but the color
+     * before light, which a row gives), the light at each pixel, the shadows' records, the break-up, the check of the
+     * alpha ranges. Returns the strips taken. */
     static const bool rows_on = zr_phone_way("ZOHAR_STRIP_ROWS");
     const bool rows = rows_on && !card && !break_up && !pixel_lit && !receives && !scene.want_motion &&
-                      (silhouette || !scene.want_surface) && previous.kind != zr_history::kMoved && !alpha_check_on();
+                      (silhouette || !scene.want_surface || scene.want_bases) && previous.kind != zr_history::kMoved &&
+                      !alpha_check_on();
+    /* The silhouette draws into an auxiliary target, which has no extra outputs. */
+    const bool with_bases = scene.want_bases && !silhouette;
     constexpr uint32_t kRowVertices = 1024; /* what the work arrays hold inside the processor's cache */
     static const bool lone_rows = zr_phone_way("ZOHAR_ROW_LONE");
     bool in_row_item = false; /* a row of this item was queued: its bones and lights are kept */
@@ -5974,14 +5983,14 @@ void draw_item(ZrFrame *f, Scene &scene, const ZrDrawItem &item) {
     int space_width = 0, space_height = 0;
     bool aux_open = false;
     zr_frame_space_size(f, &space_width, &space_height, &aux_open);
-    const bool drops_outside = drops_on && (!record || scene.debug_stats) && !scene.shadow.open && !scene.want_surface && !aux_open &&
-                               space_width > 0 && space_height > 0 && !zr_step_scan::on() &&
+    const bool drops_outside = drops_on && (!record || scene.debug_stats) && !scene.shadow.open &&
+                               (!scene.want_surface || scene.want_bases) && !aux_open && space_width > 0 && space_height > 0 && !zr_step_scan::on() &&
                                !(scene.view.camera.flags & ZR_VIEW_CAMERA_DRAW_ALL);
     /* The results of the pictures before, where the item stands still. Not with lights by material, which are the runs'. */
     static const bool keeps_on = zr_phone_way("ZOHAR_KEPT_ROWS");
     KeptItem *kept = nullptr;
     if (keeps_on && rows && !item.material_lights) {
-        const int32_t frame[4] = {space_width, space_height, drops_outside, zr_frame_unsnapped(f)};
+        const int32_t frame[4] = {space_width, space_height, (drops_outside ? 1 : 0) | (with_bases ? 2 : 0), zr_frame_unsnapped(f)};
         kept = kept_item(scene, item, p, in, shape_weight, frame);
         if (kept)
             kept->rows.resize(p.runs.size());
@@ -6048,6 +6057,7 @@ void draw_item(ZrFrame *f, Scene &scene, const ZrDrawItem &item) {
         job.family = static_cast<int>(family);
         job.record = record ? static_cast<int32_t>(record - scene.records.data()) : -1;
         job.surface_outputs = surface_outputs;
+        job.with_bases = with_bases;
         job.levels = levels_for_run(scene, item, item.texture_set, pr);
         job.block = &block;
         job.model = model;
