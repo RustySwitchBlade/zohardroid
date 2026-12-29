@@ -4091,6 +4091,8 @@ struct RunStep {
     uint32_t untextured = 0; /* the sum of their untextured */
     uint32_t n = 0, local = 0;
     uint32_t join = 0; /* the strips from this one on whose vertices also lie right after those of the strip before */
+    /* The row that begins with this strip (draw_row): its strips, 0 until it was drawn once, and their vertices. */
+    mutable uint32_t row = 0, row_vertices = 0;
 };
 
 /* Whether strip b has the draw of strip a before it and the same record but for its vertices (card_add_run). */
@@ -4548,7 +4550,7 @@ template <typename Sink> void prepare_inputs(const Scene &scene, const ZrDrawIte
     if (item.projection)
         w.value(item.projection->kind);
     if (const ZrHighlightParams *h = item.highlight) {
-        w.value(h->scale);
+        /* Not the scale: it moves with the view, and draw_item puts it in (run_input). */
         w.value(h->reflection_alpha);
         const uint8_t states = (h->highlight_state ? 1u : 0u) | (h->reflection_state ? 2u : 0u);
         w.value(states);
@@ -4807,7 +4809,6 @@ void prepare_item(const Scene &scene, const ZrDrawItem &item, PreparedItem &p) {
     finish_state(state, fog_color, scene.view, untextured, item.flags);
 
     const ZrHighlightParams *extra = item.highlight;
-    const float highlight_scale = extra ? extra->scale : 1.0f;
 
     /* The images of the set are looked up only when a strip of the block samples them: the
      * texture of a textured pass, or the reflection. The drop shadow and the silhouette draw
@@ -4938,7 +4939,7 @@ void prepare_item(const Scene &scene, const ZrDrawItem &item, PreparedItem &p) {
         in.material_color[3] = material.alpha_scale * item.transparency * multiply[3];
         for (int k = 0; k < 3; k++) {
             in.specular_color[k] = material.specular[k];
-            in.specular[k] = material.specular[k] * highlight_scale;
+            in.specular[k] = material.specular[k]; /* times the highlight's scale: run_input */
         }
         /* The highlight is squared k + 1 times, with k the exponent of the material. */
         float exponent = material.specular_exponent;
@@ -5477,6 +5478,7 @@ void kept_inputs(const ZrDrawItem &item, const StageInput &in, bool skinned, flo
     if (bones)
         w.bytes(item.bone_matrices, bones * 16 * sizeof(float));
     w.value(shape_weight);
+    w.value(item.highlight ? item.highlight->scale : 1.0f);
     if (in.lights)
         w.value(*in.lights);
     w.value(*in.view);
@@ -5718,6 +5720,7 @@ void draw_item(ZrFrame *f, Scene &scene, const ZrDrawItem &item) {
      * arrays. A run on the card whose material is that of the run before reads none of them, so they
      * are put in where something reads them, and in_run names the run whose fields it holds. */
     const PreparedRun *in_run = nullptr;
+    const float highlight_scale = item.highlight ? item.highlight->scale : 1.0f;
     auto run_input = [&](const PreparedRun &q) {
         if (in_run == &q)
             return;
@@ -5742,7 +5745,9 @@ void draw_item(ZrFrame *f, Scene &scene, const ZrDrawItem &item) {
         in.v_offset = q.map[3];
         std::memcpy(in.multiply_color, q.multiply_color, sizeof(in.multiply_color));
         std::memcpy(in.material_color, q.material_color, sizeof(in.material_color));
-        std::memcpy(in.specular, q.specular, sizeof(in.specular));
+        /* A routine of the six-light program has its factor as it is. */
+        for (int k = 0; k < 3; k++)
+            in.specular[k] = q.six_program == ZR_MATERIAL_PROGRAM_LIGHT ? q.specular[k] * highlight_scale : q.specular[k];
         std::memcpy(in.specular_color, q.specular_color, sizeof(in.specular_color));
         in.squarings = q.squarings;
         in.positions = q.positions;
@@ -5961,14 +5966,17 @@ void draw_item(ZrFrame *f, Scene &scene, const ZrDrawItem &item) {
     }
     auto draw_row = [&](size_t r) -> uint32_t {
         const PreparedRun &pr = p.runs[r];
-        uint32_t strips = 1, count = pr.n, untextured = pr.untextured;
-        const uint32_t most = r + 1 < p.runs.size() ? p.steps[r + 1].join : 0;
-        for (; strips <= most; strips++) {
-            const RunStep &s = p.steps[r + strips];
-            if (count + s.n > kRowVertices)
-                break;
-            count += s.n;
+        const RunStep &begins = p.steps[r];
+        if (!begins.row) {
+            uint32_t together = 1, vertices = pr.n;
+            const uint32_t most = r + 1 < p.runs.size() ? p.steps[r + 1].join : 0;
+            for (; together <= most && vertices + p.steps[r + together].n <= kRowVertices; together++)
+                vertices += p.steps[r + together].n;
+            begins.row = together;
+            begins.row_vertices = vertices;
         }
+        const uint32_t strips = begins.row, count = begins.row_vertices;
+        uint32_t untextured = pr.untextured;
         /* A strip that joins none is a row of its own, so that the rows that wait need not be settled for it. */
         if (strips < 2 && (!lone_rows || pr.n < 3 || pr.emboss_vectors || pr.third))
             return 0;
@@ -6947,7 +6955,10 @@ void zr_scene_draw(ZrFrame *f, const ZrDrawItem *items, int count) {
             zlog_write(log_channel(), ZLOG_ERROR, "zr_scene_draw outside a view: the items are not drawn");
         return;
     }
-    auto start = std::chrono::steady_clock::now();
+    /* A game calls this for every block of its models, and two looks at the clock each time are a part of a phone's
+     * picture: only for who looks at the figures. */
+    const bool timed = scene->debug_stats;
+    const auto start = timed ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point();
     for (int i = 0; i < count; i++)
         draw_item(f, *scene, items[i]);
     if (scene->card_mode != ZR_VERTEX_STAGE_PRECISE) {
@@ -6960,8 +6971,9 @@ void zr_scene_draw(ZrFrame *f, const ZrDrawItem *items, int count) {
                  cf->runs.size() + cf->groups.size() + cf->bone_lists.size() + cf->bones.size()) *
                 4ull;
     }
-    scene->stats.cpu_microseconds += static_cast<uint64_t>(
-        std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - start).count());
+    if (timed)
+        scene->stats.cpu_microseconds += static_cast<uint64_t>(
+            std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - start).count());
 }
 
 void zr_scene_end_view(ZrFrame *f) {
