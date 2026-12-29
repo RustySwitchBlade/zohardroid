@@ -302,6 +302,9 @@ void zp_report_exit_status(int status);
 /* Tells the gamepad on the screen (Android) that the program's settings over the game are open or closed:
  * while they are open it shows only its way back and lets every touch through. Does nothing elsewhere. */
 void zp_touch_controls_menu(bool open);
+/* Tells it that the program's panels or a page of its own over the game are shown or not: a touch beside its controls
+ * is for them while they are. Does nothing elsewhere. */
+void zp_touch_controls_panels(bool shown);
 /* The seconds without a touch after which the gamepad on the screen (Android) fades out until the next one, 0 for
  * never. Does nothing elsewhere. */
 void zp_touch_controls_fade(int seconds);

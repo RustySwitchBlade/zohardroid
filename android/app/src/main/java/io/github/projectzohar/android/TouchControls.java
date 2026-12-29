@@ -69,7 +69,8 @@ public final class TouchControls extends View {
     private static final class Part {
         String id;
         float baseX, baseY;   // where it is by default, in pixels
-        float x, y, size = 1f;
+        float wantedX, wantedY; // where the player put it
+        float x, y, size = 1f;  // where it is: the same, but all of it on the screen
         float opacity = 1f;   // 0: not to be seen, but there
         boolean hidden;       // taken away by the player
         float halfW, halfH;   // half its width and height at size 1
@@ -82,6 +83,7 @@ public final class TouchControls extends View {
 
     private final List<Control> mControls = new ArrayList<>();
     private boolean mMenuOpen;
+    private boolean mPanelsOpen;  // the program shows panels of its own over the game: free touches are theirs
     private boolean mFloating;    // a stick comes to where the finger lands
     private float mOpacity = 1f;  // of what is being drawn: argb() counts it in
     private final Paint mFill = new Paint(Paint.ANTI_ALIAS_FLAG);
@@ -95,6 +97,7 @@ public final class TouchControls extends View {
     // A finger on the settings: where it came down, where it was last, and what it has become.
     private static final int FINGER_NONE = 0, FINGER_DOWN = 1, FINGER_SCROLL = 2, FINGER_DRAG = 3;
     private int mFinger = FINGER_NONE;
+    private int mFingerId; // the first one that came down; the others do nothing
 
     // The fading: how long after the last touch (0: never), how much of the controls shows (1: all), and what moves it.
     private static final int FADE_OUT_MS = 700, FADE_IN_MS = 120;
@@ -130,6 +133,11 @@ public final class TouchControls extends View {
     public void setFadeAfter(int seconds) {
         mFadeAfterMs = Math.max(0, seconds) * 1000L;
         wake();
+    }
+
+    /** The program shows its panels or a page over the game (true): a finger beside every control works them. */
+    public void setPanelsOpen(boolean open) {
+        mPanelsOpen = open;
     }
 
     /** Whether a stick comes to the finger (true) or stays where it is. */
@@ -338,8 +346,8 @@ public final class TouchControls extends View {
             top = Math.min(top, c.cy - ry);
             bottom = Math.max(bottom, c.cy + ry);
         }
-        p.x = p.baseX = (left + right) / 2;
-        p.y = p.baseY = (top + bottom) / 2;
+        p.x = p.wantedX = p.baseX = (left + right) / 2;
+        p.y = p.wantedY = p.baseY = (top + bottom) / 2;
         p.halfW = (right - left) / 2;
         p.halfH = (bottom - top) / 2;
         for (Control c : p.controls) {
@@ -364,8 +372,8 @@ public final class TouchControls extends View {
     /** Puts a part's controls where the part is, all of it on the screen. */
     private void place(Part p) {
         final float w = getWidth(), h = getHeight(), rx = p.halfW * p.size, ry = p.halfH * p.size;
-        p.x = 2 * rx >= w ? w / 2 : Math.max(rx, Math.min(w - rx, p.x));
-        p.y = 2 * ry >= h ? h / 2 : Math.max(ry, Math.min(h - ry, p.y));
+        p.x = 2 * rx >= w ? w / 2 : Math.max(rx, Math.min(w - rx, p.wantedX));
+        p.y = 2 * ry >= h ? h / 2 : Math.max(ry, Math.min(h - ry, p.wantedY));
         for (Control c : p.controls) {
             c.cx = p.x + c.ox * p.size;
             c.cy = p.y + c.oy * p.size;
@@ -385,8 +393,8 @@ public final class TouchControls extends View {
             p.size = Math.max(TouchLayout.SMALLEST, Math.min(TouchLayout.LARGEST, at.size));
             p.opacity = Math.max(leastOpacity(p), Math.min(1f, at.opacity));
             p.hidden = at.hidden && canHide(p);
-            p.x = (at.side == 'L' ? 0f : at.side == 'R' ? getWidth() : getWidth() / 2f) + at.x * mUnit;
-            p.y = at.y * mUnit;
+            p.wantedX = (at.side == 'L' ? 0f : at.side == 'R' ? getWidth() : getWidth() / 2f) + at.x * mUnit;
+            p.wantedY = at.y * mUnit;
             place(p);
         }
     }
@@ -507,8 +515,8 @@ public final class TouchControls extends View {
 
     private void resetPlaces(Map<String, TouchLayout.Place> places) {
         for (Part p : mParts) {
-            p.x = p.baseX;
-            p.y = p.baseY;
+            p.wantedX = p.baseX;
+            p.wantedY = p.baseY;
             p.size = p.opacity = 1f;
             p.hidden = false;
             place(p);
@@ -717,9 +725,11 @@ public final class TouchControls extends View {
                     grab(event, at);
                 }
                 if (at >= 0 && mDragging) {
-                    mSelected.x = event.getX(at) + mDragX;
-                    mSelected.y = event.getY(at) + mDragY;
+                    mSelected.wantedX = event.getX(at) + mDragX;
+                    mSelected.wantedY = event.getY(at) + mDragY;
                     place(mSelected);
+                    mSelected.wantedX = mSelected.x;
+                    mSelected.wantedY = mSelected.y;
                 }
             }
             mBeside &= Math.hypot(event.getX(0) - mDownX, event.getY(0) - mDownY) <= mSlop;
@@ -881,7 +891,7 @@ public final class TouchControls extends View {
      */
     private Control floatingStick(float x, float y) {
         final float w = getWidth();
-        if (!mFloating || mMenuOpen || y < getHeight() * 0.25f || Math.abs(x - w / 2) < w * 0.05f)
+        if (!mFloating || mMenuOpen || mPanelsOpen || y < getHeight() * 0.25f || Math.abs(x - w / 2) < w * 0.05f)
             return null;
         Control best = null;
         for (Control c : mControls) {
@@ -912,8 +922,14 @@ public final class TouchControls extends View {
         c.held = now;
     }
 
+    /** How far a finger goes for a whole push. A stick that came to the finger can have less room than that to the edge. */
+    private float travel(Control c, float room) {
+        return c.away ? Math.max(1.5f * mUnit, Math.min(c.r, room * 0.9f)) : c.r;
+    }
+
     private void move(Control c, float x, float y) {
-        final float dx = (x - c.cx) / c.r, dy = (y - c.cy) / c.r;
+        final float dx = (x - c.cx) / travel(c, x < c.cx ? c.cx : getWidth() - c.cx);
+        final float dy = (y - c.cy) / travel(c, y < c.cy ? c.cy : getHeight() - c.cy);
         if (c.kind == KIND_STICK) {
             final float length = (float) Math.hypot(dx, dy);
             final float scale = length > 1f ? 1f / length : 1f;
@@ -985,8 +1001,16 @@ public final class TouchControls extends View {
     // ---- A finger on the settings ----
 
     private boolean settingsTouch(MotionEvent event) {
-        final float x = event.getX(), y = event.getY();
-        switch (event.getActionMasked()) {
+        int action = event.getActionMasked();
+        if (action == MotionEvent.ACTION_DOWN)
+            mFingerId = event.getPointerId(0);
+        final int at = event.findPointerIndex(mFingerId);
+        if (at < 0)
+            return true;
+        if (action == MotionEvent.ACTION_POINTER_UP && event.getActionIndex() == at)
+            action = MotionEvent.ACTION_UP;
+        final float x = event.getX(at), y = event.getY(at);
+        switch (action) {
         case MotionEvent.ACTION_DOWN:
             mFinger = FINGER_DOWN;
             mDownX = x;

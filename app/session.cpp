@@ -1346,6 +1346,12 @@ bool service(void *user) {
             menu_shown = menu_open;
             zp_touch_controls_menu(menu_open);
         }
+        static bool panels_shown = false;
+        const bool panels = s->overlay && zdbg_overlay_active(s->overlay);
+        if (panels != panels_shown) {
+            panels_shown = panels;
+            zp_touch_controls_panels(panels);
+        }
     }
     debug_turn(s->debug, s->step || s->replay, s->unfocused, game_menu_is_open(s->menu));
     if (s->game_autosave)

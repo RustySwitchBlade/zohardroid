@@ -1609,6 +1609,10 @@ void zp_touch_controls_menu(bool open) {
     android_call_int("menuState", open ? 1 : 0, 0);
 }
 
+void zp_touch_controls_panels(bool shown) {
+    android_call_int("panelsState", shown ? 1 : 0, 0);
+}
+
 void zp_touch_controls_fade(int seconds) {
     android_call_int("touchControlsFade", seconds, 0);
 }
@@ -2044,6 +2048,9 @@ void zp_touch_controls_floating(bool) {
 }
 
 void zp_touch_controls_menu(bool) {
+}
+
+void zp_touch_controls_panels(bool) {
 }
 
 bool zp_touch_controls_edit(void) {

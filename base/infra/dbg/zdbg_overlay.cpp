@@ -1400,10 +1400,9 @@ float column_left(const ImGuiViewport *v, int place, float width, float margin) 
                                          : v->WorkSize.x - width - margin);
 }
 
-/* The size of a popup's unit in pixels: 720 to the picture's height at the usual size, and never so large that a card
- * is wider than the picture. */
+/* The size of a popup's unit in pixels: 720 to the picture's height at the usual size. */
 float popup_unit(const ZdbgOverlay *o, const ImGuiViewport *v) {
-    return std::min(v->WorkSize.y / 720.0f * o->popup_scale, v->WorkSize.x / 560.0f);
+    return v->WorkSize.y / 720.0f * o->popup_scale;
 }
 
 /* The progress card, then the challenge icons in a row, each at its place of the settings. They
@@ -1423,7 +1422,9 @@ void draw_indicators(ZdbgOverlay *o, float *edges) {
         const int place = o->progress_place;
         const bool bottom = place >= 3;
         const float title_size = 16.0f * scale, text_size = 16.0f * scale, between = 2.0f * scale;
-        const float wrap = 320.0f * scale;
+        /* No wider than the picture. */
+        const float wrap =
+            std::max(80.0f * scale, std::min(320.0f * scale, viewport->WorkSize.x - 2 * margin - 5 * pad - side));
         ImFont *title_font = o->popup_title_font ? o->popup_title_font : ImGui::GetFont();
         ImFont *text_font = o->popup_text_font ? o->popup_text_font : ImGui::GetFont();
         const ImVec2 title = title_font->CalcTextSizeA(title_size, FLT_MAX, wrap, p.title.c_str());
@@ -1476,7 +1477,6 @@ void draw_popups(ZdbgOverlay *o, float *edges) {
     const float margin = 24.0f * scale, pad_x = 18.0f * scale, pad_y = 13.0f * scale, gap = 14.0f * scale;
     const float widest = 420.0f * scale;
     const float title_size = 18.0f * scale, text_size = 18.0f * scale, between = 6.0f * scale;
-    const float wrap = widest - 2 * pad_x;
     const int place = o->popup_place;
     const bool bottom = place >= 3;
     float edge = place_edge(viewport, edges, place, margin);
@@ -1484,12 +1484,21 @@ void draw_popups(ZdbgOverlay *o, float *edges) {
     ImFont *title_font = o->popup_title_font ? o->popup_title_font : ImGui::GetFont();
     ImFont *text_font = o->popup_text_font ? o->popup_text_font : ImGui::GetFont();
     for (const ZdbgOverlay::Popup &p : o->popups) {
-        const ImVec2 title = title_font->CalcTextSizeA(title_size, FLT_MAX, wrap, p.title.c_str());
-        const ImVec2 text = text_font->CalcTextSizeA(text_size, FLT_MAX, wrap, p.text.c_str());
-        const float height = 2 * pad_y + title.y + (p.text.empty() ? 0.0f : between + text.y);
+        float wrap = widest - 2 * pad_x;
+        ImVec2 title = title_font->CalcTextSizeA(title_size, FLT_MAX, wrap, p.title.c_str());
+        ImVec2 text = text_font->CalcTextSizeA(text_size, FLT_MAX, wrap, p.text.c_str());
+        float height = 2 * pad_y + title.y + (p.text.empty() ? 0.0f : between + text.y);
         /* The icon, when there is one, is as tall as the card inside its padding, with a gap beside it. */
         const float side = p.icon.empty() ? 0.0f : height - 2 * pad_y;
         const float beside = p.icon.empty() ? 0.0f : side + pad_x * 0.6f;
+        /* A card that would be wider than the picture has more lines instead. */
+        const float room = viewport->WorkSize.x - 2 * margin - 2 * pad_x - beside;
+        if (std::max(title.x, text.x) > room) {
+            wrap = std::max(80.0f * scale, room);
+            title = title_font->CalcTextSizeA(title_size, FLT_MAX, wrap, p.title.c_str());
+            text = text_font->CalcTextSizeA(text_size, FLT_MAX, wrap, p.text.c_str());
+            height = std::max(side + 2 * pad_y, 2 * pad_y + title.y + (p.text.empty() ? 0.0f : between + text.y));
+        }
         /* As wide as what it says, up to the widest a line wraps at. */
         const float width = std::ceil(std::max(title.x, p.text.empty() ? 0.0f : text.x)) + 2 * pad_x + beside;
         const float x = column_left(viewport, place, width, margin);

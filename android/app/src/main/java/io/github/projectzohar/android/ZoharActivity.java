@@ -182,6 +182,15 @@ public class ZoharActivity extends SDLActivity {
         return 0;
     }
 
+    /** Called by the native code: the program's own panels over the game are shown (1) or not (0). */
+    public int panelsState(final int open) {
+        runOnUiThread(() -> {
+            if (mTouchControls != null)
+                mTouchControls.setPanelsOpen(open != 0);
+        });
+        return 0;
+    }
+
     /** Called by the native code: whether the sticks on the screen come to the finger (1) or stay where they are (0). */
     public int touchControlsFloating(final int on) {
         runOnUiThread(() -> {

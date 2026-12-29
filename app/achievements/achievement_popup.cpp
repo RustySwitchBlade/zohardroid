@@ -126,8 +126,15 @@ void achievement_popup_turn(ZdbgOverlay *overlay, uint64_t now_ns, int place, fl
         g_popups.pop_front();
     std::vector<ZdbgPopup> shown;
     bool played = false;
+    /* As many as have room, in parts of the picture's height (720): a card with two lines of text needs about 100 with
+     * its gap, the progress card 60 and the challenges' icons 42. One that shows already stays. */
+    const float room = 720.0f / std::max(scale, 0.1f) - 24.0f - (indicators.progress ? 60.0f : 0.0f) -
+                       (indicators.challenges.empty() ? 0.0f : 42.0f);
+    const size_t fit = std::min<size_t>(kAtOnce, static_cast<size_t>(std::max(1.0f, room / 100.0f)));
     for (size_t i = 0; i < g_popups.size() && i < kAtOnce; i++) {
         Shown &s = g_popups[i];
+        if (i >= fit && !s.since)
+            break;
         if (!s.since) {
             s.since = now_ns;
             if (!played && s.sound_on && s.popup.sound != ACHIEVEMENT_SILENT) {
