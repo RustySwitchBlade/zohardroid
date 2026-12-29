@@ -1063,10 +1063,14 @@ ZcfgOption *g_cheat_money = nullptr;
 ZcfgOption *g_cheat_points = nullptr;
 ZcfgOption *g_cheat_level = nullptr;
 ZcfgOption *g_cheat_items = nullptr;
-/* These two are switches inside the game's own battle rules, set when the setting changes. */
+/* These three are switches inside the game's own rules, set when the setting changes. */
+ZcfgOption *g_cheat_infinite_ep = nullptr;
 ZcfgOption *g_cheat_start_ap = nullptr;
 ZcfgOption *g_cheat_max_ap = nullptr;
 const char *g_cheat_game = "";
+/* The cheats the running game was told of, a bit each. A game starts with all of its switches off, so each session begins
+ * with none: a setting that is still on from the session before is told again. */
+int g_cheats_were_on = 0;
 
 void cheats_turn(int log) {
     static uint64_t last_ns = 0;
@@ -1075,20 +1079,22 @@ void cheats_turn(int log) {
     const auto on = [](ZcfgOption *o) { return o && zcfg_get_bool(o); };
     const bool health = on(g_cheat_health), money = on(g_cheat_money), points = on(g_cheat_points),
                level = on(g_cheat_level), items = on(g_cheat_items), start_ap = on(g_cheat_start_ap),
-               max_ap = on(g_cheat_max_ap);
+               max_ap = on(g_cheat_max_ap), infinite_ep = on(g_cheat_infinite_ep);
     /* The requests themselves are not logged: which cheats are on is, when that changes. */
-    static int were_on = 0;
-    const int are_on =
-        health | money << 1 | points << 2 | level << 3 | items << 4 | start_ap << 5 | max_ap << 6, changed = are_on ^ were_on;
+    const int are_on = health | money << 1 | points << 2 | level << 3 | items << 4 | start_ap << 5 | max_ap << 6 |
+                       infinite_ep << 7,
+              changed = are_on ^ g_cheats_were_on;
     if (changed & 1 << 5)
         zdbg_cheats_set_toggle("start_ap", start_ap);
     if (changed & 1 << 6)
         zdbg_cheats_set_toggle("max_ap", max_ap);
+    if (changed & 1 << 7)
+        zdbg_cheats_set_toggle("infinite_ep", infinite_ep);
     if (changed)
-        zlog_write(log, ZLOG_INFO, "cheats on:%s%s%s%s%s%s%s%s", health ? " health" : "", money ? " money" : "",
+        zlog_write(log, ZLOG_INFO, "cheats on:%s%s%s%s%s%s%s%s%s", health ? " health" : "", money ? " money" : "",
                    points ? " points" : "", level ? " level" : "", items ? " items" : "",
-                   start_ap ? " start_ap" : "", max_ap ? " max_ap" : "", are_on ? "" : " none");
-    were_on = are_on;
+                   start_ap ? " start_ap" : "", max_ap ? " max_ap" : "", infinite_ep ? " infinite_ep" : "", are_on ? "" : " none");
+    g_cheats_were_on = are_on;
     if (items && !items_were_on)
         next_item = 1;
     if (!items)
@@ -2243,6 +2249,8 @@ int app_run_session(const AppArgs &args) {
     g_cheat_items = field_options.cheat_items;
     g_cheat_start_ap = field_options.cheat_start_ap;
     g_cheat_max_ap = field_options.cheat_max_ap;
+    g_cheat_infinite_ep = field_options.cheat_infinite_ep;
+    g_cheats_were_on = 0;
     g_cheat_game = game->id;
     run.quick_heal_on = quick_heal_on;
     run.quick_heal_priority = quick_heal_priority;

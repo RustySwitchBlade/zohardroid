@@ -119,9 +119,9 @@ const char *const kSpeed[] = {"#settings.section.speed",
                               nullptr};
 const char *const kField[] = {"#settings.section.field", "field.fast_text",          "field.quick_heal",
                               "field.quick_heal_priority", "field.quick_heal_confirm", "field.quick_heal_notice",
-                              "#settings.section.cheats", "cheat.health",             "cheat.start_ap",
-                              "cheat.max_ap",             "cheat.money",              "cheat.points",
-                              "cheat.level",              "cheat.items",
+                              "#settings.section.cheats", "cheat.health",             "cheat.infinite_ep",
+                              "cheat.start_ap",           "cheat.max_ap",             "cheat.money",
+                              "cheat.points",             "cheat.level",              "cheat.items",
                               nullptr};
 const char *const kSaves[] = {"saves.autosave", "saves.autosave_minutes", "saves.autosave_notice",
                               "saves.save_anywhere", nullptr};

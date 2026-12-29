@@ -14,6 +14,7 @@ struct FieldOptions {
     ZcfgOption *cheat_money = nullptr;         /* cheat.money: the party's money is kept at the game's cap */
     ZcfgOption *cheat_points = nullptr;        /* cheat.points: every character's tech, ether and skill points are kept at the cap */
     ZcfgOption *cheat_level = nullptr;         /* cheat.level: every character is raised to level 99 */
+    ZcfgOption *cheat_infinite_ep = nullptr;   /* cheat.infinite_ep: what the party does costs no EP */
     ZcfgOption *cheat_start_ap = nullptr;      /* cheat.start_ap: the party begins each battle with 6 AP */
     ZcfgOption *cheat_max_ap = nullptr;        /* cheat.max_ap: the party has 6 AP at the start of each turn */
     ZcfgOption *cheat_items = nullptr;         /* cheat.items: 99 of every item, once each time it is switched on */

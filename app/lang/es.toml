@@ -791,6 +791,8 @@
 # Comodidades opcionales en el campo (app/field_options.cpp, zgs_quick_heal.c).
 "settings.cheat.health.label" = "HP y EP infinitos"
 "settings.cheat.health" = "Mantiene al máximo los puntos de vida y de éter de todos los personajes del grupo y de los A.G.W.S.: se restauran aproximadamente una vez por segundo, igual que en un punto de guardado.\nUn golpe que quite de una vez todos los puntos de vida de un personaje aún puede derribarlo."
+"settings.cheat.infinite_ep.label" = "EP ilimitados"
+"settings.cheat.infinite_ep" = "Nada de lo que hacen los personajes del grupo y sus A.G.W.S. o E.S. gasta puntos de éter, ni en combate ni en el menú, y se puede usar incluso con 0. Los enemigos tampoco pueden quitárselos. Los enemigos gastan los suyos como siempre.\nEn el Episodio III los E.S. tampoco gastan EN."
 "settings.cheat.start_ap.label" = "Empezar los combates con 6 AP"
 "settings.cheat.start_ap" = "Todos los personajes del grupo y los A.G.W.S. empiezan cada combate con los 6 puntos de acción en vez de 4. Después reciben 4 por turno, como siempre. Los enemigos no cambian.\nFunciona en el Episodio I, a partir del siguiente combate."
 "settings.cheat.max_ap.label" = "6 AP en cada turno"
