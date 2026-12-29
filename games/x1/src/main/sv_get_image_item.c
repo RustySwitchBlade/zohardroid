@@ -3033,6 +3033,12 @@ void x1_sefDrawParticleListCf(SefLineData *effect, SvParticleListCfContext *cont
             continue;
         }
         item = &particles[index];
+        /* PORT: the original placed every particle before it looked whether this pass draws it. Each pass draws one kind,
+         * and most of the products were for nobody. The next particle and the next line set the place anew. */
+        if (drawMode == 2 ? item->anim.renderType != SV_RENDER_MODEL
+                          : item->color[3] == 0 || item->anim.renderType != SV_RENDER_SPRITE) {
+            continue;
+        }
         if (composePlace != 0) {
             x1_MMathMulMatrix(&particlePlace, &item->parentMatrix, &scheduler->localMatrix);
             context->draw.place = &particlePlace;

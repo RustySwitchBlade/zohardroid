@@ -4091,6 +4091,8 @@ struct RunStep {
     uint32_t untextured = 0; /* the sum of their untextured */
     uint32_t n = 0, local = 0;
     uint32_t join = 0; /* the strips from this one on whose vertices also lie right after those of the strip before */
+    /* The row that begins with this strip (draw_row): its strips, 0 until it was drawn once, and their vertices. */
+    mutable uint32_t row = 0, row_vertices = 0;
 };
 
 /* Whether strip b has the draw of strip a before it and the same record but for its vertices (card_add_run). */
@@ -5964,14 +5966,17 @@ void draw_item(ZrFrame *f, Scene &scene, const ZrDrawItem &item) {
     }
     auto draw_row = [&](size_t r) -> uint32_t {
         const PreparedRun &pr = p.runs[r];
-        uint32_t strips = 1, count = pr.n, untextured = pr.untextured;
-        const uint32_t most = r + 1 < p.runs.size() ? p.steps[r + 1].join : 0;
-        for (; strips <= most; strips++) {
-            const RunStep &s = p.steps[r + strips];
-            if (count + s.n > kRowVertices)
-                break;
-            count += s.n;
+        const RunStep &begins = p.steps[r];
+        if (!begins.row) {
+            uint32_t together = 1, vertices = pr.n;
+            const uint32_t most = r + 1 < p.runs.size() ? p.steps[r + 1].join : 0;
+            for (; together <= most && vertices + p.steps[r + together].n <= kRowVertices; together++)
+                vertices += p.steps[r + together].n;
+            begins.row = together;
+            begins.row_vertices = vertices;
         }
+        const uint32_t strips = begins.row, count = begins.row_vertices;
+        uint32_t untextured = pr.untextured;
         /* A strip that joins none is a row of its own, so that the rows that wait need not be settled for it. */
         if (strips < 2 && (!lone_rows || pr.n < 3 || pr.emboss_vectors || pr.third))
             return 0;
