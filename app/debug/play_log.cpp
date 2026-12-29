@@ -47,6 +47,7 @@ enum Hold {
 const char *const kHoldNames[kHolds] = {"shaders", "files", "uploads", "drawing", "chip"};
 struct Totals {
     double ms[kHolds] = {};
+    double chip_ms[3] = {}; /* of kChip: for the frames before, for a picture of the window to draw on, for showing it */
     double processor_ms = 0; /* of all threads */
     uint64_t states = 0, read_bytes = 0, upload_bytes = 0, sound_late = 0;
 };
@@ -68,8 +69,11 @@ Totals totals_now() {
     t.ms[kUploads] = static_cast<double>(uploads.ns) / 1e6;
     t.ms[kDrawing] =
         static_cast<double>(phase[ZR_GPU_PHASE_ENCODE] + phase[ZR_GPU_PHASE_FINISH] + phase[ZR_GPU_PHASE_SUBMIT]) / 1e6;
-    t.ms[kChip] =
-        static_cast<double>(phase[ZR_GPU_PHASE_WAIT] + phase[ZR_GPU_PHASE_ACQUIRE] + phase[ZR_GPU_PHASE_PRESENT]) / 1e6;
+    const int waits[3] = {ZR_GPU_PHASE_WAIT, ZR_GPU_PHASE_ACQUIRE, ZR_GPU_PHASE_PRESENT};
+    for (int k = 0; k < 3; k++) {
+        t.chip_ms[k] = static_cast<double>(phase[waits[k]]) / 1e6;
+        t.ms[kChip] += t.chip_ms[k];
+    }
     t.processor_ms = static_cast<double>(std::clock()) / CLOCKS_PER_SEC * 1000.0;
     t.states = built.states;
     t.read_bytes = files.bytes;
@@ -142,7 +146,7 @@ void write_summary(PlayLog *p) {
 }
 
 void append(std::string &text, const char *format, ...) {
-    char part[96];
+    char part[160];
     va_list args;
     va_start(args, format);
     std::vsnprintf(part, sizeof(part), format, args);
@@ -177,6 +181,9 @@ void write_stutter(PlayLog *p, double turn_ms, const Totals &now) {
     for (int k = 0; k < kHolds; k++)
         append(text, "%s %s %.0f", k ? "," : "", kHoldNames[k], over[k]);
     append(text, "; processor %.0f ms", processor);
+    if (most == kChip)
+        append(text, ", waited %.0f ms for the frames before, %.0f for a free picture, %.0f to show it",
+               now.chip_ms[0] - from.chip_ms[0], now.chip_ms[1] - from.chip_ms[1], now.chip_ms[2] - from.chip_ms[2]);
     if (now.states != from.states)
         append(text, ", %llu shaders made", static_cast<unsigned long long>(now.states - from.states));
     if (now.read_bytes != from.read_bytes)
