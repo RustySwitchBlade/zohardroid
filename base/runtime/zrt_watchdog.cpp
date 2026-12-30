@@ -21,12 +21,16 @@
 #include <unistd.h>
 #define ZRT_WATCHDOG_SIGNALS 1
 #endif
-#if defined(__linux__) && defined(__GLIBC__)
+#if defined(__linux__) && (defined(__GLIBC__) || defined(__ANDROID__))
 #include <dirent.h>
 #include <dlfcn.h>
 #include <elf.h>
 #include <link.h>
+#if defined(__GLIBC__)
 #include <execinfo.h>
+#else
+#include <unwind.h>
+#endif
 #include <sys/syscall.h>
 #define ZRT_WATCHDOG_STACKS 1
 #endif
@@ -40,6 +44,8 @@ namespace {
 const uint64_t kDefaultHangNs = 10000000000ull;
 const uint64_t kDefaultGraceNs = 5000000000ull;
 const uint64_t kDefaultPollNs = 250000000ull;
+/* A turn this late has the threads looked at once, before it is called a hang: a standstill can end by itself. */
+const uint64_t kLookNs = 3000000000ull;
 #if defined(ZRT_WATCHDOG_SIGNALS)
 const int kInterruptSignal = SIGINT;
 #else
@@ -152,6 +158,27 @@ int stack_signal() {
     return SIGRTMIN + 4;
 }
 
+#if !defined(__GLIBC__)
+/* Android has the C library's backtrace only from version 13 on: the compiler's unwinder does the same. */
+struct Walk {
+    void **frames;
+    int count, most;
+};
+_Unwind_Reason_Code walk_frame(struct _Unwind_Context *context, void *user) {
+    Walk &w = *static_cast<Walk *>(user);
+    const uintptr_t address = _Unwind_GetIP(context);
+    if (!address || w.count >= w.most)
+        return _URC_END_OF_STACK;
+    w.frames[w.count++] = reinterpret_cast<void *>(address);
+    return _URC_NO_REASON;
+}
+int backtrace(void **frames, int most) {
+    Walk w = {frames, 0, most};
+    _Unwind_Backtrace(walk_frame, &w);
+    return w.count;
+}
+#endif
+
 void on_stack_signal(int) {
     int n = backtrace(g_stack, kStackFrames);
     g_stack_count.store(n, std::memory_order_release);
@@ -243,6 +270,70 @@ void capture_stack(long tid, char *out, size_t size) {
         used += len;
     }
 }
+
+/* What each thread that takes part in a picture does, for the log: its state, the processor time it had within a fifth
+ * of a second, and its stack. When the game stands still, the thread that holds it mostly waits for another. */
+void log_threads(long main_tid) {
+    struct Thread {
+        long tid;
+        char name[32];
+        char state;
+        unsigned long ticks;
+    };
+    const auto look = [](long tid, Thread *t) {
+        char path[64], line[512] = "";
+        std::snprintf(path, sizeof(path), "/proc/self/task/%ld/stat", tid);
+        FILE *f = std::fopen(path, "r");
+        if (!f)
+            return false;
+        const size_t n = std::fread(line, 1, sizeof(line) - 1, f);
+        std::fclose(f);
+        line[n] = 0;
+        const char *open = std::strchr(line, '('), *close = std::strrchr(line, ')');
+        if (!open || !close || close - open > 32)
+            return false;
+        t->tid = tid;
+        std::snprintf(t->name, sizeof(t->name), "%.*s", static_cast<int>(close - open - 1), open + 1);
+        unsigned long user = 0, system = 0;
+        t->state = close[1] ? close[2] : '?';
+        if (std::sscanf(close + 2, "%*c %*d %*d %*d %*d %*d %*u %*u %*u %*u %*u %lu %lu", &user, &system) != 2)
+            return false;
+        t->ticks = user + system;
+        return true;
+    };
+    static const char *const kNames[] = {"game-", "drawing", "render", "rows-", "files-", "states"};
+    Thread threads[24];
+    int count = 0;
+    if (DIR *dir = opendir("/proc/self/task")) {
+        while (struct dirent *e = readdir(dir)) {
+            Thread t = {};
+            if (count >= 24 || e->d_name[0] < '0' || e->d_name[0] > '9' || !look(std::strtol(e->d_name, nullptr, 10), &t))
+                continue;
+            bool wanted = t.tid == main_tid;
+            for (const char *name : kNames)
+                wanted = wanted || !std::strncmp(t.name, name, std::strlen(name));
+            if (wanted)
+                threads[count++] = t;
+        }
+        closedir(dir);
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(200));
+    const long rate = sysconf(_SC_CLK_TCK);
+    for (int i = 0; i < count; i++) {
+        Thread now = threads[i];
+        look(threads[i].tid, &now);
+        const unsigned long worked = rate > 0 ? (now.ticks - threads[i].ticks) * 1000 / static_cast<unsigned long>(rate) : 0;
+        static char stack[4096];
+        capture_stack(threads[i].tid, stack, sizeof(stack));
+        zlog_write(log_channel(), ZLOG_INFO, "  thread %s%s: state %c, worked %lu of 200 ms", threads[i].name,
+                   threads[i].tid == main_tid ? " (main)" : "", now.state, worked);
+        for (const char *line = stack; *line;) {
+            const size_t length = std::strcspn(line, "\n");
+            zlog_write(log_channel(), ZLOG_INFO, "    %.*s", static_cast<int>(length), line);
+            line += length + (line[length] ? 1 : 0);
+        }
+    }
+}
 #endif
 
 /* ---- What the watchdog knows ---- */
@@ -301,6 +392,7 @@ void watch(Watchdog &w) {
     bool armed = seen != 0; /* the first turn arms it: the start of a session may take long */
     uint64_t last_change = now_ns();
     uint64_t hang_since = 0; /* the time of the last turn before a reported hang, 0 for none */
+    bool looked = false;     /* the threads were looked at since the last turn (kLookNs) */
     uint64_t end_seen = 0;   /* when the watchdog first saw the request to end */
     std::unique_lock<std::mutex> lock(w.mutex);
     while (!w.stop) {
@@ -315,6 +407,7 @@ void watch(Watchdog &w) {
                 w.longest_gap_ns.store(now - last_change, std::memory_order_relaxed);
             seen = beats;
             armed = true;
+            looked = false;
             last_change = now;
             if (hang_since) {
                 double seconds = static_cast<double>(now - hang_since) / 1e9;
@@ -328,6 +421,16 @@ void watch(Watchdog &w) {
             last_change = now; /* declared work: the time it takes is no hang */
         w.last_turn_ns.store(last_change, std::memory_order_relaxed);
         const uint64_t gap = now - last_change;
+#if defined(ZRT_WATCHDOG_STACKS)
+        if (armed && !looked && gap >= kLookNs && gap < hang_ns && config.report_hangs &&
+            w.reporting.load(std::memory_order_relaxed) &&
+            !(config.debugger_attached ? config.debugger_attached() : zrt_debugger_attached())) {
+            looked = true;
+            zlog_write(log_channel(), ZLOG_INFO, "no main turn for %.1f s: what the threads do", static_cast<double>(gap) / 1e9);
+            log_threads(w.main_tid);
+            zlog_flush();
+        }
+#endif
         if (armed && !hang_since && gap >= hang_ns && config.report_hangs &&
             w.reporting.load(std::memory_order_relaxed) && (!config.may_report || config.may_report(config.user))) {
             bool debugger = config.debugger_attached ? config.debugger_attached() : zrt_debugger_attached();
@@ -339,6 +442,9 @@ void watch(Watchdog &w) {
                 zlog_write(log_channel(), ZLOG_INFO, "the main turn has not come for %.1f s: the game may be stuck",
                            info.seconds);
                 log_info(info);
+#if defined(ZRT_WATCHDOG_STACKS)
+                log_threads(w.main_tid);
+#endif
                 if (config.on_hang)
                     config.on_hang(config.user, &info);
                 zlog_flush();
