@@ -6,6 +6,7 @@
 #include "zohar/zrt.h"
 
 #include <atomic>
+#include <cerrno>
 #include <chrono>
 #include <condition_variable>
 #include <cstdio>
@@ -179,9 +180,18 @@ int backtrace(void **frames, int most) {
 }
 #endif
 
+/* The thread asked for its stack. One that answers when the wait for it is over must not write into the next one's. */
+std::atomic<long> g_stack_asked{0};
+
 void on_stack_signal(int) {
-    int n = backtrace(g_stack, kStackFrames);
-    g_stack_count.store(n, std::memory_order_release);
+    const int error = errno;
+    long own = syscall(SYS_gettid);
+    /* Taken once: whoever gives up on the thread takes it back in the same way. */
+    if (g_stack_asked.compare_exchange_strong(own, -own)) {
+        int n = backtrace(g_stack, kStackFrames);
+        g_stack_count.store(n, std::memory_order_release);
+    }
+    errno = error;
 }
 
 void prepare_stacks() {
@@ -231,12 +241,27 @@ void capture_stack(long tid, char *out, size_t size) {
     if (!g_stack_handler_installed || tid <= 0)
         return;
     g_stack_count.store(-1, std::memory_order_relaxed);
-    if (syscall(SYS_tgkill, static_cast<long>(getpid()), tid, stack_signal()) != 0)
+    g_stack_asked.store(tid);
+    if (syscall(SYS_tgkill, static_cast<long>(getpid()), tid, stack_signal()) != 0) {
+        g_stack_asked.store(0);
         return;
+    }
     int n = -1;
     for (int i = 0; i < 100 && (n = g_stack_count.load(std::memory_order_acquire)) < 0; i++)
         std::this_thread::sleep_for(std::chrono::milliseconds(5));
-    if (n <= 0)
+    if (n < 0) {
+        long asked = tid;
+        if (g_stack_asked.compare_exchange_strong(asked, 0))
+            return; /* it has not begun, and will not any more */
+        /* It writes its stack this moment. */
+        for (int i = 0; i < 2000 && (n = g_stack_count.load(std::memory_order_acquire)) < 0; i++)
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        if (n < 0) {
+            g_stack_handler_installed = false; /* it never ends: the memory is its own from here on */
+            return;
+        }
+    }
+    if (n == 0)
         return;
     size_t used = 0;
     /* The first frames are the handler and the signal's return path. */
@@ -423,7 +448,7 @@ void watch(Watchdog &w) {
         const uint64_t gap = now - last_change;
 #if defined(ZRT_WATCHDOG_STACKS)
         if (armed && !looked && gap >= kLookNs && gap < hang_ns && config.report_hangs &&
-            w.reporting.load(std::memory_order_relaxed) &&
+            w.reporting.load(std::memory_order_relaxed) && (!config.may_report || config.may_report(config.user)) &&
             !(config.debugger_attached ? config.debugger_attached() : zrt_debugger_attached())) {
             looked = true;
             zlog_write(log_channel(), ZLOG_INFO, "no main turn for %.1f s: what the threads do", static_cast<double>(gap) / 1e9);
