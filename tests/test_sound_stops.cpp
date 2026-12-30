@@ -86,11 +86,11 @@ int main() {
         std::_Exit(1);
     }
 
-    /* The sound plays again: the frames neither stand nor run after it. */
+    /* The sound plays again: the frames neither stand nor run after it, and go an eighth slower until it has caught up. */
     held.store(false);
     const int again = run(1000);
     std::printf("the sound plays again: %d frames in 1 s\n", again);
-    ZTEST_CHECK(again >= 50 && again <= 70);
+    ZTEST_CHECK(again >= 45 && again <= 70);
     /* And once more. */
     held.store(true);
     const int second = run(2500);

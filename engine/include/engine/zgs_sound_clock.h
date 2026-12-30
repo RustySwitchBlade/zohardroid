@@ -5,7 +5,8 @@
  * movie. A PC's display, timer and sound device do not keep such a ratio. While a movie with sound
  * plays, a logic frame therefore lasts until the voice bank has mixed that many output samples, and
  * picture and sound cannot drift apart. Between two blocks of the sound device the time is carried
- * on with the host's timer, which also keeps the frames coming when nothing pulls the voice bank.
+ * on with the host's timer, which also keeps the frames coming when nothing pulls the voice bank:
+ * no device is open, or the system stopped asking the open one for sound.
  * The time never runs backward.
  *
  * Does nothing in the deterministic clock mode: there the session mixes the bank by the logic

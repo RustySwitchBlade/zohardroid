@@ -10,8 +10,10 @@
 #include <cstdio>
 #include <cstring>
 #include <deque>
+#include <memory>
 #include <mutex>
 #include <string>
+#include <thread>
 #include <vector>
 
 struct QueuedChunk {
@@ -48,6 +50,13 @@ struct ZaDevice {
     uint64_t interp_wall_ns = 0;
     double interp_carried_ns = 0.0;
     uint64_t interp_last_ns = 0;
+    /* For revive_quiet_outputs: the times the system was given sound, and whether its thread is mixing now. */
+    std::atomic<uint64_t> feeds{0};
+    std::atomic<bool> mixing{false};
+    /* Guarded by g_rate.mutex: what was seen of feeds last and when, for how long it has not moved since, in all and
+     * since the last attempt, and how long that may last. closed: the silent device is being closed, true once it is. */
+    uint64_t feeds_seen = 0, watched_ns = 0, quiet_ns = 0, quiet_since_ns = 0, quiet_limit_ns = 0;
+    std::shared_ptr<std::atomic<bool>> closed;
     std::atomic<float> volume{1.0f};
     std::vector<int16_t> buffer;
     /* Pitch-preserving time-stretcher for speed_scale != 1.0, owned by the audio thread. */
@@ -199,7 +208,6 @@ void push_event(int type, const std::string &name) {
 /* za_dev_output_counters */
 struct OutputCounters {
     std::atomic<uint64_t> requests{0}, late_requests{0}, late_us{0};
-    std::atomic<bool> mixing{false}; /* the sound's thread is inside feed */
 } g_output;
 
 void put_u32(uint8_t *out, uint32_t v) {
@@ -248,9 +256,9 @@ void SDLCALL feed(void *user, SDL_AudioStream *stream, int additional_amount, in
     if (d->buffer.size() < static_cast<size_t>(frames) * 2)
         d->buffer.resize(static_cast<size_t>(frames) * 2);
     const double scale = g_rate.speed_scale_atomic.load(std::memory_order_relaxed);
-    g_output.mixing.store(true, std::memory_order_relaxed);
+    d->mixing.store(true, std::memory_order_relaxed);
     const uint64_t source_frames = d->stretcher.render(d->buffer.data(), frames, scale, render_bank_source, d->bank);
-    g_output.mixing.store(false, std::memory_order_relaxed);
+    d->mixing.store(false, std::memory_order_relaxed);
     apply_volume(d, frames);
     /* SDL holds stream's lock throughout this callback, serializing with za_dev_played_ns() and reopen(). */
     const int queued_before_raw = SDL_GetAudioStreamQueued(stream);
@@ -269,6 +277,7 @@ void SDLCALL feed(void *user, SDL_AudioStream *stream, int additional_amount, in
                 frames > 0 ? static_cast<double>(source_frames) / static_cast<double>(frames) : scale;
             d->feed_state.last_feed_ns = end_ns;
         }
+        d->feeds.fetch_add(1, std::memory_order_relaxed);
         d->queued_chunks.push_back({out_bytes, source_frames, out_bytes, source_frames});
         d->queued_bytes_total += out_bytes;
         d->queued_src_total += source_frames;
@@ -391,6 +400,76 @@ bool reopen(ZaDevice *d, SDL_AudioDeviceID id, int latency) {
     d->stretcher.reset();
     start_stream(d);
     return true;
+}
+
+/* How long the system may ask a playing output for no sound before it is opened again, and at most after that did not
+ * help: each further attempt waits twice as long. */
+constexpr uint64_t kQuietNs = 1500000000ull, kQuietMostNs = 30000000000ull;
+
+/* Opens the outputs again that play and that the system no longer asks for sound. Android can stop without a word, for
+ * example after a long time in the background. The platform library then waits for it for ever, and the program would
+ * stay silent until its end. */
+void revive_quiet_outputs() {
+    int latency;
+    {
+        std::lock_guard<std::mutex> lock(g_choice.mutex);
+        latency = g_choice.latency;
+    }
+    std::lock_guard<std::mutex> lock(g_rate.mutex);
+    const uint64_t now = SDL_GetTicksNS();
+    for (ZaDevice *d : g_rate.devices) {
+        const uint64_t feeds = d->feeds.load(std::memory_order_relaxed);
+        /* A long step is no silence of the output: the program itself stood still, or was busy. */
+        const uint64_t step = d->watched_ns ? std::min<uint64_t>(now - d->watched_ns, 100000000ull) : 0;
+        d->watched_ns = now;
+        if (d->closed) {
+            if (!d->closed->load(std::memory_order_acquire))
+                continue;
+            d->closed.reset();
+            if (!reopen(d, d->open_id, latency))
+                zlog_write(zlog_channel("audio"), ZLOG_WARN, "the sound output did not open: %s", SDL_GetError());
+            continue;
+        }
+        if (feeds != d->feeds_seen || d->quiet_limit_ns == 0) {
+            if (d->quiet_ns >= kQuietNs)
+                zlog_write(zlog_channel("audio"), ZLOG_INFO, "the system asks for sound again after %.1f s",
+                           static_cast<double>(d->quiet_ns) / 1e9);
+            d->feeds_seen = feeds;
+            d->quiet_limit_ns = kQuietNs;
+            d->quiet_ns = d->quiet_since_ns = 0;
+            continue;
+        }
+        if (g_rate.paused || d->paused)
+            continue;
+        d->quiet_ns += step;
+        d->quiet_since_ns += step;
+        if (d->quiet_since_ns < d->quiet_limit_ns)
+            continue;
+        d->quiet_since_ns = 0;
+        d->quiet_limit_ns = std::min(d->quiet_limit_ns * 2, kQuietMostNs);
+        const double seconds = static_cast<double>(d->quiet_ns) / 1e9;
+        if (d->mixing.load(std::memory_order_relaxed)) {
+            /* Closing the device would wait for its thread. */
+            zlog_write(zlog_channel("audio"), ZLOG_WARN,
+                       "the thread of the sound has not come back from mixing for %.1f s: there is no sound", seconds);
+            continue;
+        }
+        zlog_write(zlog_channel("audio"), ZLOG_WARN,
+                   "the system has not asked for sound for %.1f s: the output is opened again", seconds);
+        /* The stream's device is closed first: a new stream beside it would only join the same silent output. On a thread
+         * of its own, since that waits for the device, and a device that never answers must not hold the game. */
+        SDL_AudioDeviceID silent;
+        {
+            std::lock_guard<std::mutex> stream_lock(d->stream_lock);
+            silent = SDL_GetAudioStreamDevice(d->stream);
+        }
+        d->closed = std::make_shared<std::atomic<bool>>(false);
+        std::thread([silent, closed = d->closed] {
+            if (silent)
+                SDL_CloseAudioDevice(silent);
+            closed->store(true, std::memory_order_release);
+        }).detach();
+    }
 }
 
 } // namespace
@@ -560,6 +639,12 @@ void za_dev_close(ZaDevice *d) {
         auto &list = g_rate.devices;
         list.erase(std::remove(list.begin(), list.end(), d), list.end());
     }
+    if (d->closed) {
+        for (int i = 0; i < 200 && !d->closed->load(std::memory_order_acquire); i++)
+            SDL_Delay(10);
+        if (!d->closed->load(std::memory_order_acquire))
+            return; /* the device never answers, and may still use the stream */
+    }
     SDL_DestroyAudioStream(d->stream);
     delete d;
 }
@@ -719,6 +804,8 @@ static void apply_choice(bool latency_changed, bool force) {
         for (ZaDevice *d : devices) {
             if (std::find(g_rate.devices.begin(), g_rate.devices.end(), d) == g_rate.devices.end())
                 continue; /* closed meanwhile */
+            if (d->closed)
+                continue; /* opened again, with the choice of then, once it is closed (revive_quiet_outputs) */
             if (d->open_id == target_id && !latency_changed)
                 continue;
             if (!reopen(d, target_id, latency)) {
@@ -805,41 +892,17 @@ bool za_dev_poll_event(ZaDevEvent *out) {
     return true;
 }
 
-/* Whether the system still asks for sound, written to the log when it stops and when it asks again: a game without
- * sound goes on, so that nobody else would tell. The output is left as it is. */
-static void watch_requests(uint64_t now) {
-    static uint64_t seen = 0, seen_at = 0, looked_at = 0;
-    static bool stopped = false;
-    const uint64_t requests = g_output.requests.load(std::memory_order_relaxed);
-    bool playing = false;
-    {
-        std::lock_guard<std::mutex> lock(g_rate.mutex);
-        for (const ZaDevice *d : g_rate.devices)
-            playing = playing || (!g_rate.paused && !d->paused);
-    }
-    const bool late = looked_at != 0 && now - looked_at > 1500000000ull; /* the program itself stood still */
-    looked_at = now;
-    if (requests != seen || !playing || late || seen_at == 0) {
-        if (stopped && requests != seen) {
-            zlog_write(zlog_channel("audio"), ZLOG_INFO, "the system asks for sound again after %.1f s",
-                       static_cast<double>(now - seen_at) / 1e9);
-            stopped = false;
-        }
-        seen = requests;
-        seen_at = now;
-        return;
-    }
-    if (!stopped && now - seen_at > 3000000000ull) {
-        stopped = true;
-        zlog_write(zlog_channel("audio"), ZLOG_WARN, "%s",
-                   g_output.mixing.load(std::memory_order_relaxed)
-                       ? "the thread of the sound has not come back from mixing for 3 s: there is no sound"
-                       : "the system has asked for no sound for 3 s: there is no sound");
-    }
+void za_dev_test_go_quiet(ZaDevice *d) {
+    std::lock_guard<std::mutex> stream_lock(d->stream_lock);
+    if (d->stream)
+        SDL_PauseAudioStreamDevice(d->stream);
 }
 
 void za_dev_service(bool force) {
-    if (g_silent.load() || !SDL_WasInit(SDL_INIT_AUDIO))
+    if (!SDL_WasInit(SDL_INIT_AUDIO))
+        return;
+    revive_quiet_outputs();
+    if (g_silent.load())
         return;
     {
         std::lock_guard<std::mutex> lock(g_choice.mutex);
@@ -848,7 +911,6 @@ void za_dev_service(bool force) {
             return;
         g_choice.checked_ns = now;
     }
-    watch_requests(SDL_GetTicksNS());
     apply_choice(false, force);
 }
 

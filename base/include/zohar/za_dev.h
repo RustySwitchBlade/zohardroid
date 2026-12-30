@@ -108,8 +108,12 @@ bool za_dev_poll_event(ZaDevEvent *out);
 
 /* Looks at the devices the system has and moves the outputs to the chosen device, or to the default
  * when it is missing. Cheap when called often: it looks at most twice a second, unless force is
- * set. Call it from the thread that runs the game. No effect for stepped or silent outputs. */
+ * set. Call it from the thread that runs the game. No effect for stepped or silent outputs.
+ * Opens an output again that plays and that the system has stopped asking for sound: call it
+ * several times a second, longer gaps between two calls do not count as silence. */
 void za_dev_service(bool force);
+/* For tests: the system stops asking this output for sound, as Android does, until it is opened again. */
+void za_dev_test_go_quiet(ZaDevice *d);
 
 /* The name of the device the first system output plays on now, or "" when there is none or the
  * platform library does not say. */

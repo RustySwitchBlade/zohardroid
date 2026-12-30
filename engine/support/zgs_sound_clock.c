@@ -12,28 +12,60 @@ static struct {
     ZrtClockMode previous;
     int use_dev;         /* following za_dev_rendered_ns() instead of raw bank render bursts */
     uint64_t dev_first;  /* za_dev_rendered_ns() origin when the clock attached to the device */
+    uint64_t dev_value;  /* the device's time since then, as read last */
+    uint64_t still_ns;   /* host time for which the device's time has not moved */
+    uint64_t ahead_ns;   /* how far the clock went on without the device */
+    int alone;           /* it goes on without the device now */
     uint64_t rendered;   /* the voice bank's frame count seen last (fallback without audio device) */
     uint64_t asked_at;   /* host time of the last reading, 0 before the first */
     double carried_ns;   /* scaled host time carried since rendered last changed */
     uint64_t first;      /* the frame count when the clock was taken */
     uint64_t last;       /* the value returned last */
-    /* The device's position seen last, since when (host time) it stands there, when it was looked at last, and the host
-     * time put in for a sound that stands: since it stopped now, and in all. */
-    uint64_t dev_seen, dev_seen_at, dev_asked_at;
-    double stood_ns;
-    uint64_t made_up_ns;
-    int stands;
 } state;
-
-/* The frames of a movie wait for its sound. When the output asks for no sound any more, or the thread that mixes it
- * hangs, they would wait for ever: the game stood still at a movie's first picture on a phone until the player closed it.
- * So a sound that has not moved for this long is taken for stopped, and the movie goes on by the host's timer. Longer than
- * any delay of a sound that plays. */
-#define SOUND_STANDS_NS 1000000000ull
 
 /* Readings further apart than this, with no sound mixed between them, span a pause of the
  * program: the frames wait for the clock at least once a frame while a movie plays. */
 #define PAUSE_GAP_NS 100000000ull
+
+/* A device whose time stands still for longer than this has lost its sound: the system no longer asks for any, which
+ * Android can do without a word, or the thread that mixes it hangs. The clock goes on with the host timer then, or the
+ * movie and with it the whole game would wait for ever: a phone stood still at a movie's first picture until the player
+ * closed the game. When the sound is back it is late by that time, and the clock lets it catch up: it takes this part of
+ * the sound's time off until the two are together again. */
+#define SOUND_LOST_NS 300000000ull
+#define CATCH_UP_PART 8
+
+/* The device's time dev_now, or the host timer's while that stands still. Never runs backward. */
+static uint64_t device_clock_ns(uint64_t dev_now, uint64_t now) {
+    uint64_t value = dev_now > state.dev_first ? dev_now - state.dev_first : 0;
+
+    if (value > state.dev_value) {
+        const uint64_t late = (value - state.dev_value) / CATCH_UP_PART;
+        if (state.alone)
+            zlog_write(zlog_channel("audio"), ZLOG_INFO, "the sound of the movie plays again, %.1f s behind: it catches up",
+                       (double)state.ahead_ns / 1e9);
+        state.alone = 0;
+        state.ahead_ns -= late < state.ahead_ns ? late : state.ahead_ns;
+        state.dev_value = value;
+        state.still_ns = 0;
+    } else if (state.asked_at != 0 && now > state.asked_at && now - state.asked_at <= PAUSE_GAP_NS) {
+        const uint64_t step = now - state.asked_at;
+        state.still_ns += step;
+        if (state.still_ns > SOUND_LOST_NS) {
+            if (!state.alone)
+                zlog_write(zlog_channel("audio"), ZLOG_WARN,
+                           "the sound has stopped during a movie: the movie goes on without it");
+            state.alone = 1;
+            state.ahead_ns += (uint64_t)((double)step * za_dev_effective_rate());
+        }
+    }
+    state.asked_at = now;
+    value = state.dev_value + state.ahead_ns;
+    if (value < state.last)
+        value = state.last;
+    state.last = value;
+    return value;
+}
 
 /* The time source of the frame clock: when a real-time audio device is open, follows
  * za_dev_rendered_ns() directly so fast-forwarded movies advance smoothly with ZaStretch's
@@ -49,35 +81,9 @@ static uint64_t sound_clock_ns(void *user) {
         if (!state.use_dev) {
             state.use_dev = 1;
             state.dev_first = dev_now > state.last ? dev_now - state.last : 0;
+            state.dev_value = state.last;
         }
-        {
-            const uint64_t now = zp_time_ns();
-            const uint64_t step = state.dev_asked_at != 0 && now > state.dev_asked_at ? now - state.dev_asked_at : 0;
-
-            if (dev_now != state.dev_seen || state.dev_seen_at == 0 || step > PAUSE_GAP_NS) {
-                /* It moves, or the program itself paused. */
-                if (state.stands)
-                    zlog_write(zlog_channel("audio"), ZLOG_INFO, "the sound of the movie plays again, %.1f s behind",
-                               (double)(state.made_up_ns + (uint64_t)state.stood_ns) / 1e9);
-                state.made_up_ns += (uint64_t)state.stood_ns;
-                state.stood_ns = 0.0;
-                state.stands = 0;
-                state.dev_seen = dev_now;
-                state.dev_seen_at = now;
-            } else if (now - state.dev_seen_at >= SOUND_STANDS_NS) {
-                if (!state.stands)
-                    zlog_write(zlog_channel("audio"), ZLOG_WARN,
-                               "the sound has stopped during a movie: the movie goes on without it");
-                state.stands = 1;
-                state.stood_ns += (double)step * za_dev_effective_rate();
-            }
-            state.dev_asked_at = now;
-        }
-        value = (dev_now > state.dev_first ? dev_now - state.dev_first : 0) + state.made_up_ns + (uint64_t)state.stood_ns;
-        if (value < state.last)
-            value = state.last;
-        state.last = value;
-        return value;
+        return device_clock_ns(dev_now, zp_time_ns());
     }
     {
         ZaBank *bank = state.bank != 0 ? state.bank() : 0;
@@ -114,13 +120,12 @@ void zgs_sound_clock_follow(const void *owner, int follow, ZgsSoundClockBank ban
         state.previous = zrt_clock_mode();
         state.use_dev = dev_now != 0;
         state.dev_first = dev_now;
+        state.dev_value = state.still_ns = state.ahead_ns = 0;
+        state.alone = 0;
         state.first = state.rendered = za_bank_frames_rendered(voices);
         state.asked_at = zp_time_ns();
         state.carried_ns = 0.0;
         state.last = 0;
-        state.dev_seen = state.dev_seen_at = state.dev_asked_at = state.made_up_ns = 0;
-        state.stood_ns = 0.0;
-        state.stands = 0;
         zrt_clock_set_audio_source(sound_clock_ns, 0);
         zrt_clock_set_mode(ZRT_CLOCK_AUDIO);
         return;
