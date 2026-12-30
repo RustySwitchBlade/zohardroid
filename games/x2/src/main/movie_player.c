@@ -403,6 +403,7 @@ int x2_moviePlayerUpdate(MoviePlayerRecord *player) {
 /* Pauses (on != 0) or resumes the player of record; game_movie toggles it with START. */
 int x2_moviePlayerPause(MoviePlayerRecord *player, int on) {
     player->handle->paused = on != 0;
+    zgs_sound_clock_pause(player->handle, on);
     if (player->handle->stream != 0) {
         x2_snd_stream_pause(player->handle->stream, on != 0 || !player->handle->sound_running);
     }

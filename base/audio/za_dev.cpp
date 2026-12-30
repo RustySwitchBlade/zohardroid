@@ -54,8 +54,9 @@ struct ZaDevice {
     std::atomic<uint64_t> feeds{0};
     std::atomic<bool> mixing{false};
     /* Guarded by g_rate.mutex: what was seen of feeds last and when, for how long it has not moved since, in all and
-     * since the last attempt, and how long that may last. closed: the silent device is being closed, true once it is. */
-    uint64_t feeds_seen = 0, watched_ns = 0, quiet_ns = 0, quiet_since_ns = 0, quiet_limit_ns = 0;
+     * since the last attempt, and how long that may last; feeds when the output was opened. closed: the silent device is
+     * being closed, true once it is. */
+    uint64_t feeds_seen = 0, feeds_opened = 0, watched_ns = 0, quiet_ns = 0, quiet_since_ns = 0, quiet_limit_ns = 0;
     std::shared_ptr<std::atomic<bool>> closed;
     std::atomic<float> volume{1.0f};
     std::vector<int16_t> buffer;
@@ -403,8 +404,23 @@ bool reopen(ZaDevice *d, SDL_AudioDeviceID id, int latency) {
 }
 
 /* How long the system may ask a playing output for no sound before it is opened again, and at most after that did not
- * help: each further attempt waits twice as long. */
-constexpr uint64_t kQuietNs = 1500000000ull, kQuietMostNs = 30000000000ull;
+ * help: each further attempt waits twice as long. After kLostNs the others let go of the device (za_dev_sound_lost). */
+constexpr uint64_t kLostNs = 1000000000ull, kQuietNs = 1500000000ull, kQuietMostNs = 30000000000ull;
+/* The platform library fills its buffers when it opens a device: so many times it takes sound without the system asking. */
+constexpr uint64_t kOpeningFeeds = 4;
+/* The closing of a silent device normally takes a few hundredths of a second. It is waited for: the platform library's own
+ * handling of the app's pause must not meet it. A device that never answers must not hold the game, though. */
+constexpr int kCloseWaitMs = 1000;
+/* Devices being closed on threads of their own. While one is, no other can be opened and the library cannot end. */
+std::atomic<int> g_closing{0};
+
+/* The silent device of d is closed: opens the output again, with g_rate.mutex held. */
+void open_closed(ZaDevice *d, int latency) {
+    d->closed.reset();
+    if (!reopen(d, d->open_id, latency))
+        zlog_write(zlog_channel("audio"), ZLOG_WARN, "the sound output did not open: %s", SDL_GetError());
+    d->feeds_opened = d->feeds_seen = d->feeds.load(std::memory_order_relaxed);
+}
 
 /* Opens the outputs again that play and that the system no longer asks for sound. Android can stop without a word, for
  * example after a long time in the background. The platform library then waits for it for ever, and the program would
@@ -419,22 +435,20 @@ void revive_quiet_outputs() {
     const uint64_t now = SDL_GetTicksNS();
     for (ZaDevice *d : g_rate.devices) {
         const uint64_t feeds = d->feeds.load(std::memory_order_relaxed);
+        const bool asked = feeds != d->feeds_seen && feeds - d->feeds_opened > kOpeningFeeds;
+        d->feeds_seen = feeds;
         /* A long step is no silence of the output: the program itself stood still, or was busy. */
         const uint64_t step = d->watched_ns ? std::min<uint64_t>(now - d->watched_ns, 100000000ull) : 0;
         d->watched_ns = now;
         if (d->closed) {
-            if (!d->closed->load(std::memory_order_acquire))
-                continue;
-            d->closed.reset();
-            if (!reopen(d, d->open_id, latency))
-                zlog_write(zlog_channel("audio"), ZLOG_WARN, "the sound output did not open: %s", SDL_GetError());
+            if (d->closed->load(std::memory_order_acquire))
+                open_closed(d, latency);
             continue;
         }
-        if (feeds != d->feeds_seen || d->quiet_limit_ns == 0) {
+        if (asked || d->quiet_limit_ns == 0) {
             if (d->quiet_ns >= kQuietNs)
                 zlog_write(zlog_channel("audio"), ZLOG_INFO, "the system asks for sound again after %.1f s",
                            static_cast<double>(d->quiet_ns) / 1e9);
-            d->feeds_seen = feeds;
             d->quiet_limit_ns = kQuietNs;
             d->quiet_ns = d->quiet_since_ns = 0;
             continue;
@@ -464,11 +478,19 @@ void revive_quiet_outputs() {
             silent = SDL_GetAudioStreamDevice(d->stream);
         }
         d->closed = std::make_shared<std::atomic<bool>>(false);
+        g_closing.fetch_add(1);
         std::thread([silent, closed = d->closed] {
             if (silent)
                 SDL_CloseAudioDevice(silent);
+            g_closing.fetch_sub(1);
             closed->store(true, std::memory_order_release);
         }).detach();
+        for (int i = 0; i < kCloseWaitMs && !d->closed->load(std::memory_order_acquire); i++)
+            SDL_Delay(1);
+        if (d->closed->load(std::memory_order_acquire))
+            open_closed(d, latency);
+        else
+            zlog_write(zlog_channel("audio"), ZLOG_WARN, "the silent output does not close: the game goes on without sound");
     }
 }
 
@@ -486,6 +508,12 @@ ZaDevice *za_dev_open(ZaBank *bank) {
             g_stepped.devices.push_back(d);
             return d;
         }
+    }
+    for (int i = 0; i < 2 * kCloseWaitMs && g_closing.load() != 0; i++)
+        SDL_Delay(1);
+    if (g_closing.load() != 0) {
+        zlog_write(zlog_channel("audio"), ZLOG_WARN, "no audio output: the last one does not close");
+        return nullptr;
     }
     if (!ensure_audio())
         return nullptr;
@@ -642,8 +670,11 @@ void za_dev_close(ZaDevice *d) {
     if (d->closed) {
         for (int i = 0; i < 200 && !d->closed->load(std::memory_order_acquire); i++)
             SDL_Delay(10);
-        if (!d->closed->load(std::memory_order_acquire))
-            return; /* the device never answers, and may still use the stream */
+        if (!d->closed->load(std::memory_order_acquire)) {
+            /* The device never answers and may still use the stream and d, but no more the bank, which the caller frees. */
+            SDL_SetAudioStreamGetCallback(d->stream, nullptr, nullptr);
+            return;
+        }
     }
     SDL_DestroyAudioStream(d->stream);
     delete d;
@@ -890,6 +921,18 @@ bool za_dev_poll_event(ZaDevEvent *out) {
         *out = g_choice.events.front();
     g_choice.events.pop_front();
     return true;
+}
+
+bool za_dev_sound_lost(void) {
+    if (g_closing.load() != 0)
+        return true;
+    std::lock_guard<std::mutex> lock(g_rate.mutex);
+    return std::any_of(g_rate.devices.begin(), g_rate.devices.end(),
+                       [](const ZaDevice *d) { return d->closed || d->quiet_ns >= kLostNs; });
+}
+
+bool za_dev_closing(void) {
+    return g_closing.load() != 0;
 }
 
 void za_dev_test_go_quiet(ZaDevice *d) {

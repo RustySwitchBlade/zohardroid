@@ -106,6 +106,8 @@ void x1_movie_sound_queued(const void *work, int bytes);
  * Does nothing in the deterministic clock mode: there the caller of the session pulls the
  * mixer by the logic frame, which gives the same ratio. */
 void x1_movie_clock_follow_sound(const void *work, int follow);
+/* The movie stands on the pause screen (paused nonzero), or plays on: zgs_sound_clock_pause. */
+void x1_movie_clock_pause(int paused);
 /* True while the frame clock follows the sound of a movie. */
 int x1_movie_clock_follows_sound(void);
 

@@ -90,7 +90,7 @@ SDL_AudioDeviceID target_device(void) {
 
 /* A sound of ui/sounds/ on a stream of its own, beside the game's: at the volume of the whole game. */
 void play(int which, uint64_t now_ns) {
-    if (which != ACHIEVEMENT_SOUND_UNLOCK)
+    if (which != ACHIEVEMENT_SOUND_UNLOCK || za_dev_sound_lost())
         return;
     if (g_sound_ns && now_ns >= g_sound_ns && now_ns - g_sound_ns < kSoundCooldownNs)
         return;
@@ -120,7 +120,8 @@ void achievement_popup_add(const AchievementPopup &popup, bool sound_on) {
 
 void achievement_popup_turn(ZdbgOverlay *overlay, uint64_t now_ns, int place, float scale,
                             const AchievementIndicators &indicators) {
-    if (g_sound && SDL_GetAudioStreamQueued(g_sound) <= 0 && SDL_GetAudioStreamAvailable(g_sound) <= 0)
+    if (g_sound && (za_dev_sound_lost() ||
+                    (SDL_GetAudioStreamQueued(g_sound) <= 0 && SDL_GetAudioStreamAvailable(g_sound) <= 0)))
         stop_sound();
     while (!g_popups.empty() && g_popups.front().since && now_ns - g_popups.front().since >= kShownNs)
         g_popups.pop_front();

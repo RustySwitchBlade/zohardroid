@@ -275,6 +275,10 @@ void x1_movie_clock_follow_sound(const void *work, int follow) {
     zgs_sound_clock_follow(work, follow, x1_sound_hw_bank);
 }
 
+void x1_movie_clock_pause(int paused) {
+    zgs_sound_clock_pause(0, paused);
+}
+
 int x1_movie_clock_follows_sound(void) {
     return zgs_sound_clock_following();
 }

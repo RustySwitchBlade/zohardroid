@@ -413,6 +413,7 @@ int x3_moviePlayerPause(MoviePlayerRecord *player, int value) {
         return 0;
     }
     player->handle->paused = value != 0;
+    zgs_sound_clock_pause(player->handle, value);
     if (player->handle->stream != 0) {
         x3_snd_stream_pause(player->handle->stream, value != 0 || !player->handle->sound_running);
     }

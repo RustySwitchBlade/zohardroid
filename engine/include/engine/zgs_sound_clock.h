@@ -29,6 +29,9 @@ typedef ZaBank *(*ZgsSoundClockBank)(void);
  * when owner holds it (a null owner gives it back whoever holds it); the clock mode it had before
  * is restored unless somebody changed it in the meantime. */
 void zgs_sound_clock_follow(const void *owner, int follow, ZgsSoundClockBank bank);
+/* paused nonzero: the movie of owner (null: whoever holds the clock) stands on its pause screen, and its sound with it,
+ * while the frames go on. Zero: it plays on. */
+void zgs_sound_clock_pause(const void *owner, int paused);
 /* True while the frame clock follows a movie's sound. */
 int zgs_sound_clock_following(void);
 

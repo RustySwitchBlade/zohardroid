@@ -112,6 +112,11 @@ bool za_dev_poll_event(ZaDevEvent *out);
  * Opens an output again that plays and that the system has stopped asking for sound: call it
  * several times a second, longer gaps between two calls do not count as silence. */
 void za_dev_service(bool force);
+/* True from one second of such silence on until the sound is back. A program that plays on a stream of its own beside the
+ * outputs lets go of it then, and opens none: the silent device is only closed when nobody uses it. */
+bool za_dev_sound_lost(void);
+/* A silent device has not been closed yet, and may never be: the platform library must not be ended. Any thread. */
+bool za_dev_closing(void);
 /* For tests: the system stops asking this output for sound, as Android does, until it is opened again. */
 void za_dev_test_go_quiet(ZaDevice *d);
 

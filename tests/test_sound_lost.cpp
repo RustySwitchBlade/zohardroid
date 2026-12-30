@@ -89,11 +89,14 @@ int main() {
     f = play(30, false);
     ZTEST_CHECK(f.longest_ms < 150);
     ZTEST_CHECK_EQ(za_bank_frames_rendered(bank), silent);
+    ZTEST_CHECK(!za_dev_sound_lost()); /* nobody looked after it */
 
     /* Looked after again, the output is opened again within two seconds, and the frames go on through it. */
     f = play(150, true);
-    ZTEST_CHECK(f.longest_ms < 700);
+    ZTEST_CHECK(f.longest_ms < 250);
     ZTEST_CHECK(za_bank_frames_rendered(bank) > silent);
+    ZTEST_CHECK(!za_dev_sound_lost());
+    ZTEST_CHECK(!za_dev_closing());
 
     /* The clock was ahead of the sound: it lets it catch up, an eighth slower, and the frames stay even. */
     f = play(120, true);
@@ -108,8 +111,26 @@ int main() {
     f = play(60, false);
     ZTEST_CHECK(f.longest_ms < 700 && f.all_ms < 1900);
 
-    f = play(150, true);
+    f = play(75, true);
     ZTEST_CHECK(f.longest_ms < 150);
+    ZTEST_CHECK(za_dev_sound_lost()); /* for more than a second */
+    f = play(75, true);
+    ZTEST_CHECK(f.longest_ms < 250);
+
+    /* The same while the movie stands on its pause screen: its sound stood too, and has nothing to catch up. */
+    zgs_sound_clock_follow(&movie, 0, test_bank);
+    zgs_sound_clock_follow(&movie, 1, test_bank);
+    play(5, true);
+    zgs_sound_clock_pause(&movie, 1);
+    za_dev_test_go_quiet(device);
+    f = play(150, true);
+    ZTEST_CHECK(f.longest_ms < 700);
+    play(30, true);
+    ZTEST_CHECK(!za_dev_sound_lost());
+    zgs_sound_clock_pause(&movie, 0);
+    f = play(120, true);
+    ZTEST_CHECK(f.longest_ms < 150);
+    ZTEST_CHECK(f.all_ms > 1900 && f.all_ms < 2200);
 
     /* The thread that mixes hangs: looking after the output does not wait for it, and the sound plays on after it. */
     za_bank_set_tick(bank, 200, tick, nullptr);

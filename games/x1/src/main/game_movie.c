@@ -583,6 +583,7 @@ void x1_GameMpeg2Play(char *name, int mode) {
                         x1_GamePauseDispEvent();
                         x1_xglSleep();
                         x1_PartyTimePauseStart();
+                        x1_movie_clock_pause(1);
                         for (;;) {
                             pad = x1_PadData.half_2a;
                             if (pad & PAD_BUTTON_SKIP) {
@@ -600,6 +601,7 @@ void x1_GameMpeg2Play(char *name, int mode) {
                         }
                     finish_movie_pause:
                         x1_PartyTimePauseEnd();
+                        x1_movie_clock_pause(0);
                         x1_xglSoundEffectNormalDirect(MOVIE_SE_PAUSE);
                         x1_sRender.scene_disabled = 0;
                         x1_GameLoopState.status = MOVIE_INPUT_DELAY;

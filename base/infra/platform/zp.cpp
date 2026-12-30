@@ -1,6 +1,7 @@
 #include "zohar/zp.h"
 #include "zp_perf_hint.h"
 
+#include "zohar/za_dev.h"
 #include "zohar/zlog.h"
 
 #include <SDL3/SDL.h>
@@ -503,7 +504,9 @@ void zp_shutdown(void) {
     if (!SDL_CursorVisible())
         SDL_ShowCursor();
     zp_set_background_execution(false);
-    SDL_Quit();
+    /* The library would wait for a sound device that never closes. The program ends in a moment anyway. */
+    if (!za_dev_closing())
+        SDL_Quit();
     g.started = false;
 }
 
