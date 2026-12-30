@@ -199,6 +199,7 @@ void push_event(int type, const std::string &name) {
 /* za_dev_output_counters */
 struct OutputCounters {
     std::atomic<uint64_t> requests{0}, late_requests{0}, late_us{0};
+    std::atomic<bool> mixing{false}; /* the sound's thread is inside feed */
 } g_output;
 
 void put_u32(uint8_t *out, uint32_t v) {
@@ -247,7 +248,9 @@ void SDLCALL feed(void *user, SDL_AudioStream *stream, int additional_amount, in
     if (d->buffer.size() < static_cast<size_t>(frames) * 2)
         d->buffer.resize(static_cast<size_t>(frames) * 2);
     const double scale = g_rate.speed_scale_atomic.load(std::memory_order_relaxed);
+    g_output.mixing.store(true, std::memory_order_relaxed);
     const uint64_t source_frames = d->stretcher.render(d->buffer.data(), frames, scale, render_bank_source, d->bank);
+    g_output.mixing.store(false, std::memory_order_relaxed);
     apply_volume(d, frames);
     /* SDL holds stream's lock throughout this callback, serializing with za_dev_played_ns() and reopen(). */
     const int queued_before_raw = SDL_GetAudioStreamQueued(stream);
@@ -802,6 +805,39 @@ bool za_dev_poll_event(ZaDevEvent *out) {
     return true;
 }
 
+/* Whether the system still asks for sound, written to the log when it stops and when it asks again: a game without
+ * sound goes on, so that nobody else would tell. The output is left as it is. */
+static void watch_requests(uint64_t now) {
+    static uint64_t seen = 0, seen_at = 0, looked_at = 0;
+    static bool stopped = false;
+    const uint64_t requests = g_output.requests.load(std::memory_order_relaxed);
+    bool playing = false;
+    {
+        std::lock_guard<std::mutex> lock(g_rate.mutex);
+        for (const ZaDevice *d : g_rate.devices)
+            playing = playing || (!g_rate.paused && !d->paused);
+    }
+    const bool late = looked_at != 0 && now - looked_at > 1500000000ull; /* the program itself stood still */
+    looked_at = now;
+    if (requests != seen || !playing || late || seen_at == 0) {
+        if (stopped && requests != seen) {
+            zlog_write(zlog_channel("audio"), ZLOG_INFO, "the system asks for sound again after %.1f s",
+                       static_cast<double>(now - seen_at) / 1e9);
+            stopped = false;
+        }
+        seen = requests;
+        seen_at = now;
+        return;
+    }
+    if (!stopped && now - seen_at > 3000000000ull) {
+        stopped = true;
+        zlog_write(zlog_channel("audio"), ZLOG_WARN, "%s",
+                   g_output.mixing.load(std::memory_order_relaxed)
+                       ? "the thread of the sound has not come back from mixing for 3 s: there is no sound"
+                       : "the system has asked for no sound for 3 s: there is no sound");
+    }
+}
+
 void za_dev_service(bool force) {
     if (g_silent.load() || !SDL_WasInit(SDL_INIT_AUDIO))
         return;
@@ -812,6 +848,7 @@ void za_dev_service(bool force) {
             return;
         g_choice.checked_ns = now;
     }
+    watch_requests(SDL_GetTicksNS());
     apply_choice(false, force);
 }
 

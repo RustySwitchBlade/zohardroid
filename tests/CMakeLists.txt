@@ -35,6 +35,10 @@ add_test(NAME test_zr_dxc_cache COMMAND test_zr_dxc_cache ${CMAKE_CURRENT_BINARY
 if(TARGET zohar_engine_support)
     zohar_test(test_zgs_sound_clock test_zgs_sound_clock.c)
     target_link_libraries(test_zgs_sound_clock PRIVATE zohar_engine_support)
+    # The sound of a movie stops: its frames go on.
+    zohar_test(test_sound_stops test_sound_stops.cpp)
+    target_link_libraries(test_sound_stops PRIVATE zohar_engine_support)
+    set_tests_properties(test_sound_stops PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 60 ENVIRONMENT "SDL_AUDIODRIVER=dummy;SDL_VIDEODRIVER=dummy")
     # The console output of the game code in the log: whole lines, the games' EUC-JP text as UTF-8.
     zohar_test(test_zgs_compat test_zgs_compat.c)
     target_link_libraries(test_zgs_compat PRIVATE zohar_engine_support)

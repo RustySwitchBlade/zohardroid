@@ -301,7 +301,7 @@ void log_threads(long main_tid) {
         t->ticks = user + system;
         return true;
     };
-    static const char *const kNames[] = {"game-", "drawing", "render", "rows-", "files-", "states"};
+    static const char *const kNames[] = {"game-", "drawing", "render", "rows-", "files-", "states", "SDLAudio", "AudioTrack"};
     Thread threads[24];
     int count = 0;
     if (DIR *dir = opendir("/proc/self/task")) {
