@@ -18,7 +18,11 @@ const ProgramControlDef kProgramControls[] = {
     {"overlay", "key:F1 pad:leftshoulder&pad:back", PROGRAM_CONTROL_ALWAYS | PROGRAM_CONTROL_YIELDS},
     /* The combination beside the guide button, which the system or Steam may keep for itself. */
     {"settings", "key:Escape pad:guide pad:rightshoulder&pad:start", PROGRAM_CONTROL_ALWAYS | PROGRAM_CONTROL_YIELDS},
+#if !defined(__ANDROID__)
+    /* Not on a phone, whose window is the screen in every mode. Some send F11 by themselves, a fingerprint sensor under the
+     * player's finger for example: each time the setting was changed and written, and the picture stood for half a second. */
     {"window_mode", "key:F11", PROGRAM_CONTROL_ALWAYS},
+#endif
     /* The speed keys of the tester tools: they act only while those are on. */
     {"pause", "key:F5", PROGRAM_CONTROL_ALWAYS},
     {"step", "key:F6", PROGRAM_CONTROL_ALWAYS},
