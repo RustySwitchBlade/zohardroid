@@ -14,6 +14,7 @@
 #include <cstring>
 #include <deque>
 #include <filesystem>
+#include <list>
 #include <mutex>
 #include <string>
 #include <system_error>
@@ -21,6 +22,7 @@
 #include <memory>
 #include <string_view>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 #ifdef _WIN32
@@ -193,6 +195,51 @@ struct ZfsJob {
     std::condition_variable finished;
 };
 
+/* A large read that several threads do together, a chunk of the pack each in turn. Whoever wants it takes part, and waits
+ * at the end for the chunks that others have begun alone: a helper that comes too late finds nothing to do. */
+struct SharedRead {
+    const ZpkPack *pack = nullptr;
+    uint64_t index = 0;
+    int64_t offset = 0, size = 0;
+    uint8_t *out = nullptr;
+    std::mutex mutex;
+    std::condition_variable finished;
+    int64_t next = 0; /* so many bytes are given out */
+    int reading = 0;
+    int result = Z_OK;
+
+    void take_part() {
+        std::unique_lock<std::mutex> lock(mutex);
+        while (next < size && result == Z_OK) {
+            const int64_t at = next;
+            /* Up to the chunk's end, so that no chunk is expanded twice. */
+            const int64_t n = std::min<int64_t>(ZPK_CHUNK_SIZE - (offset + at) % ZPK_CHUNK_SIZE, size - at);
+            next += n;
+            reading++;
+            lock.unlock();
+            const int got = zpk_read(pack, index, static_cast<uint64_t>(offset + at), out + at, static_cast<size_t>(n));
+            lock.lock();
+            if (got != Z_OK)
+                result = got;
+            if (--reading == 0)
+                finished.notify_all();
+        }
+    }
+    int wait() {
+        std::unique_lock<std::mutex> lock(mutex);
+        finished.wait(lock, [this] { return reading == 0; });
+        return result;
+    }
+};
+
+/* The name of a twin's entry: its content key in hexadecimal digits. */
+static std::string twin_name(const uint8_t key[16]) {
+    char hex[33];
+    for (int i = 0; i < 16; i++)
+        std::snprintf(hex + i * 2, 3, "%02x", key[i]);
+    return hex;
+}
+
 struct ZfsSystem {
     std::mutex mounts_mutex;   /* a mount may come while the game runs and opens files */
     std::vector<Mount> mounts; /* sorted, first match wins */
@@ -210,6 +257,9 @@ struct ZfsSystem {
     struct Twin {
         std::vector<uint8_t> data;
         int users = 0;
+        uint64_t mounted = 0;                   /* ZfsSystem::mounted when it was read */
+        bool ahead = false;                     /* read ahead, and not opened since */
+        std::list<std::string>::iterator place; /* in idle, while users is 0 */
     };
     std::unordered_map<std::string, Twin> twins;
     /* The game path of each content hash of the packs (zfs_path_of_content), made at its first use. */
@@ -217,6 +267,124 @@ struct ZfsSystem {
     bool content_ready = false;
     std::unordered_map<std::string, std::string> content_paths;
     std::unordered_map<const void *, std::string> twin_by_pointer;
+    /* zfs_keep_twins. idle: the twins without a user, the last released one at the end. being_read: those that a worker
+     * or zfs_twin_open reads, without the mutex; whoever else wants one waits for twin_read. mounted: counts the changes of the mounts, so
+     * that what was read before one is not kept after it. */
+    size_t keep_bytes = 0;
+    bool read_ahead = false;
+    std::list<std::string> idle;
+    size_t idle_bytes = 0;
+    std::unordered_set<std::string> being_read;
+    std::condition_variable twin_read;
+    uint64_t mounted = 0;
+    ZfsTwinCounters counters = {};
+    /* The files whose twins are read ahead, under queue_mutex: by one worker at a time, so that another is free for what
+     * the game waits for. */
+    std::deque<std::string> ahead;
+    bool reading_ahead = false;
+    std::deque<std::shared_ptr<SharedRead>> shared; /* reads that want helpers, under queue_mutex */
+    static constexpr int64_t kSharedSize = 1 << 20; /* from this size on a read is shared */
+
+    /* A read of a file, which the workers help with when it is a large one (zfs_keep_twins). */
+    int read_file(ZfsFile *file, int64_t offset, void *out, int64_t size) {
+        if (offset < 0 || size < 0 || offset > file->size || size > file->size - offset)
+            return Z_ERROR_RANGE;
+        if (!file->pack) {
+            std::lock_guard<std::mutex> lock(file->loose_mutex);
+            if (zfs_fseek(file->loose, offset, SEEK_SET) != 0)
+                return Z_ERROR_IO;
+            return std::fread(out, 1, static_cast<size_t>(size), file->loose) == static_cast<size_t>(size) ? Z_OK
+                                                                                                          : Z_ERROR_IO;
+        }
+        if (size < kSharedSize || (file->flags & ZPK_ENTRY_RAW) || !share_reads.load(std::memory_order_relaxed))
+            return zpk_read(file->pack, file->index, static_cast<uint64_t>(offset), out, static_cast<size_t>(size));
+        const auto read = std::make_shared<SharedRead>();
+        read->pack = file->pack;
+        read->index = file->index;
+        read->offset = offset;
+        read->size = size;
+        read->out = static_cast<uint8_t *>(out);
+        {
+            std::lock_guard<std::mutex> lock(queue_mutex);
+            shared.insert(shared.end(), workers.size(), read);
+        }
+        queue_signal.notify_all();
+        read->take_part();
+        return read->wait();
+    }
+    std::atomic<bool> share_reads{false};
+
+    /* The rest under twin_mutex. */
+    void forget_twin(const std::string &hex) {
+        const auto it = twins.find(hex);
+        idle.erase(it->second.place);
+        idle_bytes -= it->second.data.size();
+        twin_by_pointer.erase(it->second.data.data());
+        twins.erase(it);
+    }
+    void keep_twin(std::unordered_map<std::string, Twin>::iterator it) {
+        it->second.place = idle.insert(idle.end(), it->first);
+        idle_bytes += it->second.data.size();
+        while (idle_bytes > keep_bytes)
+            forget_twin(std::string(idle.front()));
+    }
+    void mounts_changed() {
+        std::lock_guard<std::mutex> lock(twin_mutex);
+        mounted++;
+        while (!idle.empty())
+            forget_twin(std::string(idle.front()));
+    }
+
+    void mount(Mount m) {
+        {
+            std::lock_guard<std::mutex> lock(mounts_mutex);
+            m.order = next_order++;
+            mounts.push_back(std::move(m));
+            sort_mounts();
+        }
+        mounts_changed(); /* without the other mutex: a twin is opened with both, the other way round */
+    }
+
+    void read_twin_ahead(const std::string &path) {
+        ZfsFile *name = zfs_open(this, ("twin:" + path).c_str());
+        if (!name)
+            return;
+        uint8_t key[16];
+        const bool named = zfs_size(name) == 16 && zfs_read(name, 0, key, 16) == Z_OK;
+        zfs_close(name);
+        if (!named)
+            return;
+        const std::string hex = twin_name(key);
+        uint64_t before;
+        {
+            std::lock_guard<std::mutex> lock(twin_mutex);
+            if (twins.count(hex) || !being_read.insert(hex).second)
+                return;
+            before = mounted;
+        }
+        Twin twin;
+        bool whole = false;
+        if (ZfsFile *file = zfs_open(this, hex.c_str())) {
+            /* One that would push out all the others is left to whoever wants it. */
+            if (zfs_size(file) > 0 && static_cast<uint64_t>(zfs_size(file)) <= keep_bytes / 2) {
+                twin.data.resize(static_cast<size_t>(zfs_size(file)));
+                whole = read_file(file, 0, twin.data.data(), zfs_size(file)) == Z_OK;
+            }
+            zfs_close(file);
+        }
+        {
+            std::lock_guard<std::mutex> lock(twin_mutex);
+            being_read.erase(hex);
+            if (whole && mounted == before) {
+                twin.ahead = true;
+                twin.mounted = before;
+                const auto it = twins.emplace(hex, std::move(twin)).first;
+                twin_by_pointer[it->second.data.data()] = hex;
+                keep_twin(it);
+            }
+        }
+        twin_read.notify_all();
+    }
 
     void sort_mounts() {
         std::stable_sort(mounts.begin(), mounts.end(), [](const Mount &a, const Mount &b) {
@@ -226,40 +394,125 @@ struct ZfsSystem {
         });
     }
 
+    /* The name of a pack's file among the twins, for a read of the whole of it. Empty for the others: parts, loose files,
+     * those a pack stores as they are (the movies), and what is small or would push out too much. */
+    std::string kept_name(const ZfsFile *file, int64_t offset, int64_t size) {
+        if (!file->pack || (file->flags & ZPK_ENTRY_RAW) || offset != 0 || size != file->size || size < 65536 ||
+            static_cast<uint64_t>(size) > keep_bytes / 4)
+            return {};
+        char name[64];
+        std::snprintf(name, sizeof(name), "file:%p:%llu", static_cast<const void *>(file->pack),
+                      static_cast<unsigned long long>(file->index));
+        return name;
+    }
+    bool take_kept_file(const std::string &name, void *out) {
+        const Twin *twin;
+        {
+            std::lock_guard<std::mutex> lock(twin_mutex);
+            const auto it = twins.find(name);
+            if (it == twins.end())
+                return false;
+            counters.files_kept++;
+            if (it->second.users++ == 0) {
+                idle.erase(it->second.place);
+                idle_bytes -= it->second.data.size();
+            }
+            twin = &it->second; /* stays while it has a user */
+        }
+        std::memcpy(out, twin->data.data(), twin->data.size());
+        zfs_twin_release(this, twin->data.data());
+        return true;
+    }
+    void keep_file(const std::string &name, std::vector<uint8_t> bytes, uint64_t before) {
+        Twin twin;
+        twin.data = std::move(bytes);
+        twin.mounted = before;
+        std::lock_guard<std::mutex> lock(twin_mutex);
+        if (mounted != before || twins.count(name))
+            return;
+        const auto it = twins.emplace(name, std::move(twin)).first;
+        twin_by_pointer[it->second.data.data()] = name;
+        keep_twin(it);
+    }
+
     void run_job(ZfsJob *job) {
+        uint64_t before = 0;
+        std::string name;
+        {
+            std::lock_guard<std::mutex> lock(twin_mutex);
+            before = mounted;
+            if (keep_bytes > 0)
+                name = kept_name(job->file, job->offset, job->size);
+        }
         /* Read in pieces so progress is visible and a cancel takes effect soon. */
         const int64_t piece = ZPK_CHUNK_SIZE;
         int result = Z_OK;
         int64_t done = 0;
+        if (!name.empty() && take_kept_file(name, job->out)) {
+            done = job->size;
+            job->done.store(done);
+            name.clear();
+        }
+        std::vector<uint8_t> copy;
+        if (!name.empty())
+            copy.reserve(static_cast<size_t>(job->size));
         while (done < job->size && result == Z_OK && !job->cancel.load()) {
-            int64_t n = std::min(piece, job->size - done);
-            result = zfs_read(job->file, job->offset + done, static_cast<uint8_t *>(job->out) + done, n);
+            /* Two chunks for each thread that may help, and still a progress now and then. */
+            int64_t n = std::min(share_reads.load(std::memory_order_relaxed) ? kSharedSize : piece, job->size - done);
+            result = read_file(job->file, job->offset + done, static_cast<uint8_t *>(job->out) + done, n);
             if (result == Z_OK) {
+                /* Before the progress tells of it: the game may use and change the bytes from then on. */
+                if (!name.empty())
+                    copy.insert(copy.end(), static_cast<const uint8_t *>(job->out) + done,
+                                static_cast<const uint8_t *>(job->out) + done + n);
                 done += n;
                 job->done.store(done);
             }
         }
         if (result == Z_OK && job->cancel.load() && done < job->size)
             result = Z_ERROR_BUSY;
+        if (!name.empty() && result == Z_OK)
+            keep_file(name, std::move(copy), before);
         {
             std::lock_guard<std::mutex> lock(job->mutex);
             job->state.store(result == Z_OK ? 1 : result);
+            job->finished.notify_all(); /* with the mutex: whoever waited may delete the job as soon as it is free */
         }
-        job->finished.notify_all();
     }
 
     void worker() {
         for (;;) {
-            ZfsJob *job;
+            ZfsJob *job = nullptr;
+            std::string path;
+            std::shared_ptr<SharedRead> read;
             {
                 std::unique_lock<std::mutex> lock(queue_mutex);
-                queue_signal.wait(lock, [&] { return stopping || !queue.empty(); });
-                if (queue.empty())
+                queue_signal.wait(lock, [&] {
+                    return stopping || !shared.empty() || !queue.empty() || (!ahead.empty() && !reading_ahead);
+                });
+                if (!shared.empty()) { /* first: somebody waits for it at this moment */
+                    read = std::move(shared.front());
+                    shared.pop_front();
+                } else if (!queue.empty()) {
+                    job = queue.front();
+                    queue.pop_front();
+                } else if (stopping) {
                     return;
-                job = queue.front();
-                queue.pop_front();
+                } else {
+                    path = std::move(ahead.front());
+                    ahead.pop_front();
+                    reading_ahead = true;
+                }
             }
-            run_job(job);
+            if (read) {
+                read->take_part();
+            } else if (job) {
+                run_job(job);
+            } else {
+                read_twin_ahead(path);
+                std::lock_guard<std::mutex> lock(queue_mutex);
+                reading_ahead = false; /* this worker looks at the rest itself */
+            }
         }
     }
 };
@@ -301,10 +554,7 @@ int zfs_mount_pack(ZfsSystem *fs, const char *pack_path, int priority, ZpkPack *
     Mount m;
     m.priority = priority;
     m.pack = pack;
-    std::lock_guard<std::mutex> lock(fs->mounts_mutex);
-    m.order = fs->next_order++;
-    fs->mounts.push_back(m);
-    fs->sort_mounts();
+    fs->mount(m);
     if (out)
         *out = pack;
     return Z_OK;
@@ -319,10 +569,7 @@ int zfs_mount_folder(ZfsSystem *fs, const char *folder, int priority, uint32_t f
     m.flags = flags;
     /* Leave zfs_mount_folder unindexed so files added to the folder after mount remain visible;
      * static mod folders mounted via zfs_mount_override are pre-indexed. */
-    std::lock_guard<std::mutex> lock(fs->mounts_mutex);
-    m.order = fs->next_order++;
-    fs->mounts.push_back(std::move(m));
-    fs->sort_mounts();
+    fs->mount(std::move(m));
     return Z_OK;
 }
 
@@ -345,10 +592,7 @@ int zfs_mount_override(ZfsSystem *fs, const char *path, int priority, ZfsOverrid
         m.folder_index = index_folder(m.folder);
         found.entry_count = m.folder_index->size();
         {
-            std::lock_guard<std::mutex> lock(fs->mounts_mutex);
-            m.order = fs->next_order++;
-            fs->mounts.push_back(std::move(m));
-            fs->sort_mounts();
+            fs->mount(std::move(m));
         }
         if (info)
             *info = found;
@@ -400,10 +644,7 @@ int zfs_mount_override(ZfsSystem *fs, const char *path, int priority, ZfsOverrid
     Mount m;
     m.priority = priority;
     m.pack = pack;
-    std::lock_guard<std::mutex> lock(fs->mounts_mutex);
-    m.order = fs->next_order++;
-    fs->mounts.push_back(std::move(m));
-    fs->sort_mounts();
+    fs->mount(std::move(m));
     if (info)
         *info = found;
     return Z_OK;
@@ -419,10 +660,7 @@ int zfs_mount_files(ZfsSystem *fs, const char *const *keys, const char *const *p
     Mount m;
     m.priority = priority;
     m.table = std::move(table);
-    std::lock_guard<std::mutex> lock(fs->mounts_mutex);
-    m.order = fs->next_order++;
-    fs->mounts.push_back(std::move(m));
-    fs->sort_mounts();
+    fs->mount(std::move(m));
     return Z_OK;
 }
 
@@ -610,14 +848,24 @@ uint32_t zfs_flags(ZfsFile *file) {
 }
 
 int zfs_read(ZfsFile *file, int64_t offset, void *out, int64_t size) {
-    if (offset < 0 || size < 0 || offset > file->size || size > file->size - offset)
-        return Z_ERROR_RANGE;
-    if (file->pack)
-        return zpk_read(file->pack, file->index, static_cast<uint64_t>(offset), out, static_cast<size_t>(size));
-    std::lock_guard<std::mutex> lock(file->loose_mutex);
-    if (zfs_fseek(file->loose, offset, SEEK_SET) != 0)
-        return Z_ERROR_IO;
-    return std::fread(out, 1, static_cast<size_t>(size), file->loose) == static_cast<size_t>(size) ? Z_OK : Z_ERROR_IO;
+    ZfsSystem *fs = file->fs;
+    if (!fs->share_reads.load(std::memory_order_relaxed))
+        return fs->read_file(file, offset, out, size);
+    std::string name;
+    uint64_t before = 0;
+    if (size >= 65536) {
+        std::lock_guard<std::mutex> lock(fs->twin_mutex);
+        before = fs->mounted;
+        name = fs->kept_name(file, offset, size);
+    }
+    if (!name.empty() && fs->take_kept_file(name, out))
+        return Z_OK;
+    const int result = fs->read_file(file, offset, out, size);
+    if (!name.empty() && result == Z_OK) {
+        const uint8_t *bytes = static_cast<const uint8_t *>(out);
+        fs->keep_file(name, std::vector<uint8_t>(bytes, bytes + size), before);
+    }
+    return result;
 }
 
 void zfs_close(ZfsFile *file) {
@@ -638,8 +886,11 @@ ZfsJob *zfs_read_async(ZfsFile *file, int64_t offset, void *out, int64_t size) {
     {
         std::lock_guard<std::mutex> lock(fs->queue_mutex);
         fs->queue.push_back(job);
+        ZpkEntryInfo info;
+        if (fs->read_ahead && offset == 0 && file->pack && zpk_entry_info(file->pack, file->index, &info) == Z_OK)
+            fs->ahead.push_back(info.key);
     }
-    fs->queue_signal.notify_one();
+    fs->queue_signal.notify_all();
     return job;
 }
 
@@ -678,30 +929,53 @@ void zfs_job_release(ZfsJob *job) {
 }
 
 ZfsFile *zfs_twin_open_file(ZfsSystem *fs, const uint8_t key[16]) {
-    char hex[33];
-    for (int i = 0; i < 16; i++)
-        std::snprintf(hex + i * 2, 3, "%02x", key[i]);
-    return zfs_open(fs, hex);
+    return zfs_open(fs, twin_name(key).c_str());
+}
+
+void zfs_keep_twins(ZfsSystem *fs, size_t keep_bytes, bool ahead) {
+    std::lock_guard<std::mutex> lock(fs->twin_mutex);
+    std::lock_guard<std::mutex> queue(fs->queue_mutex);
+    fs->keep_bytes = keep_bytes;
+    fs->read_ahead = ahead && keep_bytes > 0;
+    fs->share_reads.store(keep_bytes > 0);
+}
+
+void zfs_twin_counters(ZfsSystem *fs, ZfsTwinCounters *out) {
+    std::lock_guard<std::mutex> lock(fs->twin_mutex);
+    *out = fs->counters;
+    out->kept_bytes = fs->idle_bytes;
 }
 
 int zfs_twin_open(ZfsSystem *fs, const uint8_t key[16], const void **data, size_t *size) {
-    char hex[33];
-    for (int i = 0; i < 16; i++)
-        std::snprintf(hex + i * 2, 3, "%02x", key[i]);
-    std::lock_guard<std::mutex> lock(fs->twin_mutex);
+    const std::string hex = twin_name(key);
+    std::unique_lock<std::mutex> lock(fs->twin_mutex);
+    fs->twin_read.wait(lock, [&] { return !fs->being_read.count(hex); });
+    fs->counters.opened++;
     auto it = fs->twins.find(hex);
     if (it == fs->twins.end()) {
-        ZfsFile *file = zfs_open(fs, hex);
-        if (!file)
-            return Z_ERROR_NOT_FOUND;
+        /* Without the mutex, which the workers take for the reads of others. */
+        fs->being_read.insert(hex);
         ZfsSystem::Twin twin;
-        twin.data.resize(static_cast<size_t>(file->size));
-        int result = zfs_read(file, 0, twin.data.data(), file->size);
-        zfs_close(file);
+        twin.mounted = fs->mounted;
+        lock.unlock();
+        int result = Z_ERROR_NOT_FOUND;
+        if (ZfsFile *file = zfs_open(fs, hex.c_str())) {
+            twin.data.resize(static_cast<size_t>(file->size));
+            result = fs->read_file(file, 0, twin.data.data(), file->size);
+            zfs_close(file);
+        }
+        lock.lock();
+        fs->being_read.erase(hex);
+        fs->twin_read.notify_all();
         if (result != Z_OK)
             return result;
         it = fs->twins.emplace(hex, std::move(twin)).first;
         fs->twin_by_pointer[it->second.data.data()] = hex;
+    } else if (it->second.users == 0) {
+        fs->idle.erase(it->second.place);
+        fs->idle_bytes -= it->second.data.size();
+        (it->second.ahead ? fs->counters.found_ahead : fs->counters.found_kept)++;
+        it->second.ahead = false;
     }
     it->second.users++;
     *data = it->second.data.data();
@@ -715,10 +989,14 @@ void zfs_twin_release(ZfsSystem *fs, const void *data) {
     if (by_pointer == fs->twin_by_pointer.end())
         return;
     auto it = fs->twins.find(by_pointer->second);
-    if (it != fs->twins.end() && --it->second.users <= 0) {
-        fs->twins.erase(it);
-        fs->twin_by_pointer.erase(by_pointer);
+    if (it == fs->twins.end() || it->second.users <= 0 || --it->second.users > 0)
+        return;
+    if (!it->second.data.empty() && it->second.data.size() <= fs->keep_bytes && it->second.mounted == fs->mounted) {
+        fs->keep_twin(it);
+        return;
     }
+    fs->twins.erase(it);
+    fs->twin_by_pointer.erase(by_pointer);
 }
 
 void zfs_content_key(const void *data, size_t size, uint8_t key[16]) {

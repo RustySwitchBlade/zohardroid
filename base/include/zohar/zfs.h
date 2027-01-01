@@ -175,6 +175,21 @@ void zfs_job_release(ZfsJob *job);                  /* waits for the worker to l
 /* Twin lookup by content key. The data stays valid until zfs_twin_release. */
 int zfs_twin_open(ZfsSystem *fs, const uint8_t key[16], const void **data, size_t *size);
 void zfs_twin_release(ZfsSystem *fs, const void *data);
+/* For slow devices, where a room's or a battle's twins take longer than a picture to read and unpack: keep_bytes of
+ * released twins stay in memory, the last released ones, for the next zfs_twin_open (a field after its battle). With ahead
+ * an asynchronous read of a file from its start is followed by one of its twin ("twin:" and its path), which zfs_twin_open
+ * then finds or waits for. Files of a pack that were read whole stay with the twins, for the next such read (the room's
+ * file, read again after each battle), and the workers help with reads of a megabyte and more. Off (0, false) until this is called, before the first read. What is
+ * mounted later empties it. */
+void zfs_keep_twins(ZfsSystem *fs, size_t keep_bytes, bool ahead);
+typedef struct ZfsTwinCounters {
+    uint64_t opened;     /* by zfs_twin_open */
+    uint64_t found_kept; /* of them, those still in memory after their release */
+    uint64_t found_ahead; /* and those read ahead, for the first time they are opened */
+    uint64_t files_kept; /* whole files read from memory */
+    uint64_t kept_bytes; /* in memory now without a user */
+} ZfsTwinCounters;
+void zfs_twin_counters(ZfsSystem *fs, ZfsTwinCounters *out);
 /* The twin of a content key as a file, for code that reads only parts of it (the pictures of a
  * texture set as they are needed) and keeps no copy of the whole. Null when no mount has it. */
 ZfsFile *zfs_twin_open_file(ZfsSystem *fs, const uint8_t key[16]);

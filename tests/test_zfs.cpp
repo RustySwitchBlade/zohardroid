@@ -3,7 +3,9 @@
 #include "ztest.h"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
+#include <chrono>
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
@@ -114,6 +116,203 @@ static void test_writer_threads(const std::string &folder) {
     zpk_writer_add(w, "a", files[18].data(), files[18].size(), 0, 0);
     zpk_writer_abort(w);
     ZTEST_CHECK(read_all(folder + "/given-up.zpk").empty());
+}
+
+/* Twins that stay after their release, twins read ahead, and both against the mounts (zfs_keep_twins). */
+static void test_kept_twins(const std::string &folder) {
+    const size_t size = 300000;
+    const int count = 6;
+    std::vector<std::vector<uint8_t>> twins;
+    std::vector<std::array<uint8_t, 16>> keys(count);
+    const std::string path = folder + "/twins.zpk", other = folder + "/twins-over.zpk";
+    const auto name_of = [&](int k) {
+        char hex[33];
+        for (int i = 0; i < 16; i++)
+            std::snprintf(hex + i * 2, 3, "%02x", keys[k][i]);
+        return std::string(hex);
+    };
+    const auto file_of = [](int k) { return "data\\model" + std::to_string(k) + ".lex"; };
+    ZpkWriter *w = zpk_writer_create(path.c_str(), ZPK_KIND_MAIN, nullptr, 3);
+    for (int k = 0; k < count; k++) {
+        twins.push_back(pattern(size + static_cast<size_t>(k), 40 + k));
+        zfs_content_key(twins[k].data(), twins[k].size(), keys[k].data());
+        const std::vector<uint8_t> raw = pattern(70000, 60 + k);
+        zpk_writer_add(w, file_of(k).c_str(), raw.data(), raw.size(), 0, 0);
+        zpk_writer_add(w, ("twin:" + file_of(k)).c_str(), keys[k].data(), 16, 0, 0);
+        zpk_writer_add(w, name_of(k).c_str(), twins[k].data(), twins[k].size(), 0, 0);
+    }
+    ZTEST_CHECK_EQ(zpk_writer_finish(w), Z_OK);
+    const auto open_right = [&](ZfsSystem *fs, int k) {
+        const void *data = nullptr;
+        size_t got = 0;
+        if (zfs_twin_open(fs, keys[k].data(), &data, &got) != Z_OK)
+            return false;
+        const bool right = got == twins[k].size() && std::memcmp(data, twins[k].data(), got) == 0;
+        zfs_twin_release(fs, data);
+        return right;
+    };
+    const auto counters = [](ZfsSystem *fs) {
+        ZfsTwinCounters c = {};
+        zfs_twin_counters(fs, &c);
+        return c;
+    };
+    const auto read_raw = [&](ZfsSystem *fs, int k) {
+        ZfsFile *file = zfs_open(fs, file_of(k).c_str());
+        std::vector<uint8_t> raw(static_cast<size_t>(zfs_size(file)));
+        ZfsJob *job = zfs_read_async(file, 0, raw.data(), zfs_size(file));
+        const bool right = zfs_job_wait(job) == Z_OK && raw == pattern(70000, 60 + k);
+        zfs_job_release(job);
+        zfs_close(file);
+        return right;
+    };
+
+    /* Off: nothing stays. */
+    ZfsSystem *fs = zfs_create(2);
+    ZTEST_CHECK_EQ(zfs_mount_pack(fs, path.c_str(), 0, nullptr), Z_OK);
+    ZTEST_CHECK(read_raw(fs, 0) && open_right(fs, 0) && open_right(fs, 0));
+    ZTEST_CHECK_EQ(counters(fs).found_kept + counters(fs).found_ahead + counters(fs).kept_bytes, 0);
+
+    /* Room for three: the last released ones stay, and what is in use counts for nothing. */
+    zfs_keep_twins(fs, 3 * size + 100, false);
+    for (int k = 0; k < 5; k++)
+        ZTEST_CHECK(open_right(fs, k));
+    ZTEST_CHECK_EQ(counters(fs).found_kept, 0);
+    ZTEST_CHECK_EQ(counters(fs).kept_bytes, 3 * size + 2 + 3 + 4);
+    ZTEST_CHECK(open_right(fs, 2));
+    ZTEST_CHECK_EQ(counters(fs).found_kept, 1);
+    ZTEST_CHECK(open_right(fs, 0)); /* pushes out 3, the oldest since 2 was taken again */
+    ZTEST_CHECK_EQ(counters(fs).found_kept, 1);
+    ZTEST_CHECK(open_right(fs, 2) && open_right(fs, 4));
+    ZTEST_CHECK_EQ(counters(fs).found_kept, 3);
+    const void *held = nullptr, *again = nullptr;
+    size_t got = 0;
+    ZTEST_CHECK_EQ(zfs_twin_open(fs, keys[2].data(), &held, &got), Z_OK);
+    for (int k = 3; k < count; k++)
+        ZTEST_CHECK(open_right(fs, k));
+    ZTEST_CHECK(std::memcmp(held, twins[2].data(), got) == 0);
+    ZTEST_CHECK_EQ(zfs_twin_open(fs, keys[2].data(), &again, &got), Z_OK);
+    ZTEST_CHECK(again == held);
+    zfs_twin_release(fs, again);
+    ZTEST_CHECK(std::memcmp(held, twins[2].data(), got) == 0);
+
+    /* A mount empties it, and what was in use then does not stay either. */
+    std::vector<uint8_t> replaced = pattern(5000, 99);
+    w = zpk_writer_create(other.c_str(), ZPK_KIND_OVERRIDE, nullptr, 3);
+    zpk_writer_add(w, name_of(2).c_str(), replaced.data(), replaced.size(), 0, 0);
+    ZTEST_CHECK_EQ(zpk_writer_finish(w), Z_OK);
+    ZTEST_CHECK_EQ(zfs_mount_pack(fs, other.c_str(), 1, nullptr), Z_OK);
+    ZTEST_CHECK_EQ(counters(fs).kept_bytes, 0);
+    zfs_twin_release(fs, held);
+    ZTEST_CHECK_EQ(counters(fs).kept_bytes, 0);
+    ZTEST_CHECK_EQ(zfs_twin_open(fs, keys[2].data(), &held, &got), Z_OK);
+    ZTEST_CHECK(got == replaced.size() && std::memcmp(held, replaced.data(), got) == 0);
+    zfs_twin_release(fs, held);
+    zfs_destroy(fs);
+
+    /* Ahead: the twin is there, or on its way, when it is opened after its file. */
+    fs = zfs_create(2);
+    ZTEST_CHECK_EQ(zfs_mount_pack(fs, path.c_str(), 0, nullptr), Z_OK);
+    zfs_keep_twins(fs, 4 * size, true);
+    ZTEST_CHECK(read_raw(fs, 1));
+    for (int i = 0; i < 2000 && counters(fs).kept_bytes < size; i++)
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    ZTEST_CHECK_EQ(counters(fs).kept_bytes, 70000 + size + 1); /* the file itself stays too */
+    ZTEST_CHECK(open_right(fs, 1) && open_right(fs, 1));
+    ZTEST_CHECK_EQ(counters(fs).found_ahead, 1);
+    ZTEST_CHECK_EQ(counters(fs).found_kept, 1);
+
+    /* Everything at once from four threads, with too little room for all. */
+    std::atomic<int> wrong{0};
+    std::vector<std::thread> threads;
+    for (int t = 0; t < 4; t++)
+        threads.emplace_back([&, t] {
+            uint32_t seed = 7u + static_cast<uint32_t>(t);
+            for (int i = 0; i < 300; i++) {
+                seed = seed * 1103515245u + 12345u;
+                const int k = static_cast<int>((seed >> 16) % count);
+                if ((seed >> 8 & 3) == 0 ? !read_raw(fs, k) : !open_right(fs, k))
+                    wrong++;
+            }
+        });
+    for (std::thread &t : threads)
+        t.join();
+    ZTEST_CHECK_EQ(wrong.load(), 0);
+    ZTEST_CHECK(counters(fs).kept_bytes <= 4 * size);
+    ZTEST_CHECK(read_raw(fs, 3)); /* and the end comes while a twin is read ahead */
+    zfs_destroy(fs);
+
+    /* Whole files: the second read comes from memory, a part never does, and a mount puts its own file in the place. */
+    fs = zfs_create(2);
+    ZTEST_CHECK_EQ(zfs_mount_pack(fs, path.c_str(), 0, nullptr), Z_OK);
+    zfs_keep_twins(fs, 4 * size, false);
+    ZTEST_CHECK(read_raw(fs, 1));
+    ZTEST_CHECK_EQ(counters(fs).files_kept, 0);
+    ZTEST_CHECK_EQ(counters(fs).kept_bytes, 70000);
+    ZTEST_CHECK(read_raw(fs, 1) && read_raw(fs, 1));
+    ZTEST_CHECK_EQ(counters(fs).files_kept, 2);
+    ZTEST_CHECK_EQ(counters(fs).kept_bytes, 70000);
+    {
+        ZfsFile *file = zfs_open(fs, file_of(1).c_str());
+        const std::vector<uint8_t> raw = pattern(70000, 61);
+        std::vector<uint8_t> part(69999);
+        ZfsJob *job = zfs_read_async(file, 1, part.data(), 69999);
+        ZTEST_CHECK_EQ(zfs_job_wait(job), Z_OK);
+        ZTEST_CHECK(std::memcmp(part.data(), raw.data() + 1, part.size()) == 0);
+        zfs_job_release(job);
+        zfs_close(file);
+        ZTEST_CHECK_EQ(counters(fs).files_kept, 2);
+    }
+    /* A read that waits for it is kept and found as well. */
+    ZTEST_CHECK(read_all(fs, file_of(2).c_str()) == pattern(70000, 62));
+    ZTEST_CHECK(read_raw(fs, 2) && read_all(fs, file_of(2).c_str()) == pattern(70000, 62));
+    ZTEST_CHECK_EQ(counters(fs).files_kept, 4);
+    const std::string third = folder + "/files-over.zpk";
+    const std::vector<uint8_t> newer = pattern(70000, 123);
+    w = zpk_writer_create(third.c_str(), ZPK_KIND_OVERRIDE, nullptr, 3);
+    zpk_writer_add(w, file_of(1).c_str(), newer.data(), newer.size(), 0, 0);
+    ZTEST_CHECK_EQ(zpk_writer_finish(w), Z_OK);
+    ZTEST_CHECK_EQ(zfs_mount_pack(fs, third.c_str(), 1, nullptr), Z_OK);
+    ZTEST_CHECK_EQ(counters(fs).kept_bytes, 0);
+    ZTEST_CHECK(read_all(fs, file_of(1).c_str()) == newer && !read_raw(fs, 1));
+    zfs_destroy(fs);
+
+    /* Large reads, which the workers help with: whole and in parts that begin and end inside a chunk, from several
+     * threads at once, in both ways of reading, too large to be kept. */
+    const std::string large_path = folder + "/large.zpk";
+    const std::vector<uint8_t> large = pattern(3 * (size_t{1} << 20) + 12345, 77);
+    w = zpk_writer_create(large_path.c_str(), ZPK_KIND_MAIN, nullptr, 3);
+    zpk_writer_add(w, "large", large.data(), large.size(), 0, 0);
+    ZTEST_CHECK_EQ(zpk_writer_finish(w), Z_OK);
+    fs = zfs_create(2);
+    ZTEST_CHECK_EQ(zfs_mount_pack(fs, large_path.c_str(), 0, nullptr), Z_OK);
+    zfs_keep_twins(fs, 4 * size, true);
+    threads.clear();
+    for (int t = 0; t < 3; t++)
+        threads.emplace_back([&, t] {
+            ZfsFile *file = zfs_open(fs, "large");
+            uint32_t seed = 21u + static_cast<uint32_t>(t);
+            for (int i = 0; i < 40; i++) {
+                seed = seed * 1103515245u + 12345u;
+                const size_t at = i % 8 == 0 ? 0 : (seed >> 4) % (size_t{1} << 20);
+                const size_t length = i % 8 == 0 ? large.size() : large.size() - at - (seed >> 24);
+                std::vector<uint8_t> got_bytes(length + 1, 0xEE);
+                int status;
+                if (i % 2) {
+                    ZfsJob *job = zfs_read_async(file, static_cast<int64_t>(at), got_bytes.data(), static_cast<int64_t>(length));
+                    status = zfs_job_wait(job);
+                    zfs_job_release(job);
+                } else {
+                    status = zfs_read(file, static_cast<int64_t>(at), got_bytes.data(), static_cast<int64_t>(length));
+                }
+                if (status != Z_OK || std::memcmp(got_bytes.data(), large.data() + at, length) != 0 || got_bytes[length] != 0xEE)
+                    wrong++;
+            }
+            zfs_close(file);
+        });
+    for (std::thread &t : threads)
+        t.join();
+    ZTEST_CHECK_EQ(wrong.load(), 0);
+    zfs_destroy(fs);
 }
 
 int main(int argc, char **argv) {
@@ -253,6 +452,8 @@ int main(int argc, char **argv) {
     zpk_writer_add(w, "a", small.data(), 20, 0, 0);
     ZTEST_CHECK_EQ(zpk_writer_finish(w), Z_ERROR_INVALID_ARGUMENT);
     ZTEST_CHECK(!std::filesystem::exists(over_path));
+
+    test_kept_twins(dir.string());
 
     /* ---- File system: packs, override order, folders, discs ---- */
     std::vector<uint8_t> small_override = pattern(1200, 7), small_loose = pattern(1300, 8);

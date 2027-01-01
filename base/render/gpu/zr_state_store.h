@@ -72,6 +72,9 @@ class ZrStateStore {
         return true;
     }
 
+    /* Every state of the file, in the order of the keys. */
+    std::map<uint64_t, unsigned> states() const { return {states_.begin(), states_.end()}; }
+
     void note(uint64_t key, unsigned seconds) {
         const auto [at, added] = states_.try_emplace(key, seconds);
         if (!added && at->second <= seconds)

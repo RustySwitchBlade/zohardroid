@@ -44,6 +44,7 @@
 #include "zohar/zp.h"
 #include "zohar/zstr.h"
 #include "zohar/zr.h"
+#include "zohar/zr_phone.h"
 #include "zohar/zr_driver.h"
 #include "zohar/zr_gpu.h"
 #include "zohar/zr_letters.h"
@@ -1807,6 +1808,9 @@ int app_run_session(const AppArgs &args) {
     const uint64_t packs_start = zp_time_ns();
     const uint64_t resident_before_packs = perf_resident_kib();
     ZfsSystem *files = zfs_create(2);
+    /* A phone reads and unpacks a megabyte in a tenth of a picture: what a battle or a room takes again stays. */
+    if (zr_phone_way("ZOHAR_KEEP_FILES"))
+        zfs_keep_twins(files, size_t{48} << 20, zr_phone_way("ZOHAR_FILES_AHEAD"));
     zfs_set_reads_complete_at_poll(files, args.step);
     std::string pack = args.pack.empty() ? app_pack_path(game, settings) : args.pack;
     int mounted = zfs_mount_pack(files, pack.c_str(), 0, nullptr);

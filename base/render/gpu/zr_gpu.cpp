@@ -1272,6 +1272,69 @@ bool none_ahead(const ZrGpuPipelineDesc &desc) {
     return more_plain() && short_fog() && desc.color_mask == 0;
 }
 
+/* What a key of pipeline_handle_key stands for. */
+struct KeyedState {
+    ZrGpuPipelineDesc desc = {};
+    int part = 0;
+    bool discards = true;
+    int plain = kWhole;
+};
+
+/* The state of a key, for the keys of the draws of the game's own picture: without the debug views, the extra outputs,
+ * light, occlusion, soft particles and dithering. False for the others, and for a short program that is not in use. The
+ * mask test and write come back as one of those that share the key (handle_key). */
+bool state_of_key(uint64_t key, KeyedState *state) {
+    *state = KeyedState{};
+    ZrGpuPipelineDesc &desc = state->desc;
+    const uint64_t program = key >> 60;
+    constexpr int kPrograms[] = {kPlain, kFlat, kPlainFog, kFlatFog, kNone};
+    for (int plain : kPrograms)
+        if (short_key(plain) >> 60 == program)
+            state->plain = plain;
+    if (program != short_key(state->plain) >> 60)
+        return false;
+    uint64_t rest = key & ((uint64_t(1) << 60) - 1);
+    const auto digit = [&rest](unsigned base) {
+        const unsigned value = static_cast<unsigned>(rest % base);
+        rest /= base;
+        return static_cast<uint8_t>(value);
+    };
+    state->discards = digit(2) == 0;
+    state->part = digit(4);
+    desc.color_format = digit(2);
+    desc.depth_only = digit(2);
+    desc.soft_particle = digit(2);
+    desc.occlude = digit(2);
+    desc.dither = digit(2);
+    desc.second = digit(1 + LEVEL_RULES);
+    desc.lighting = digit(2);
+    desc.output_source = digit(2);
+    desc.output_write = digit(kOutputSets);
+    desc.outputs = digit(kOutputSets);
+    desc.polygon_lines = digit(2);
+    desc.view = digit(ZR_GPU_VIEW_KINDS);
+    desc.has_depth = digit(2);
+    desc.topology = digit(3);
+    desc.color_mask = digit(4);
+    desc.mask_write = digit(4);
+    desc.mask_test = digit(4);
+    desc.depth_write = digit(2);
+    desc.depth_test = digit(5);
+    desc.blend_d = digit(3);
+    desc.blend_c = digit(4);
+    desc.blend_b = digit(3);
+    desc.blend_a = digit(3);
+    desc.blend_enable = digit(2);
+    if (rest != 0 || desc.depth_only || desc.soft_particle || desc.occlude || desc.dither || desc.lighting ||
+        desc.output_source || desc.output_write || desc.outputs || desc.polygon_lines || desc.view != ZR_GPU_VIEW_NONE)
+        return false;
+    if (state->plain != kWhole &&
+        (state->part != 0 || !plain_state(desc) || (state->plain != kPlain && !more_plain()) ||
+         ((state->plain == kPlainFog || state->plain == kFlatFog || state->plain == kNone) && !short_fog())))
+        return false;
+    return pipeline_handle_key(desc, state->part, state->discards, state->plain) == key;
+}
+
 /* The short programs that are made ahead for a state, each given to take with whether it has the alpha test. */
 template <typename Take> void short_forms(const ZrGpuPipelineDesc &desc, const Take &take) {
     if (!plain_state(desc))
@@ -1906,7 +1969,9 @@ struct ZrGpuStates {
     bool playing = false; /* the start is over: a state is compiled when it is drawn with, and noted */
     std::chrono::steady_clock::time_point begun, looked;
     std::vector<std::unique_ptr<Later>> later;
-    size_t known = 0; /* so many at the front of them are known to be drawn with (state_known) */
+    bool no_session = true; /* the store knows no start with the target that this session draws to */
+    size_t own = 0;   /* so many at the front of them were drawn with in earlier sessions here */
+    size_t known = 0; /* and so many with those that the list of the game's places names (kKnownStates) */
     std::unordered_map<uint64_t, Later *> by_key;
     size_t next = 0;
     std::mutex mutex;
@@ -1938,23 +2003,33 @@ constexpr KnownState kKnownStates[] = {
 #include "zr_state_list.inc"
 };
 
+/* Whether a state draws to the game's target of 8 bits a color, from its key (pipeline_handle_key). */
+static bool state_small(uint64_t key) {
+    return (key >> 3 & 1) == 0;
+}
+
+/* In which order the states are compiled: those of earlier sessions, then those of the list above, then the rest. Until
+ * there was a session with this target (no_session), the list stands for the sessions. */
+enum StateRank { kOwnState = 0, kListedState = 1, kOtherState = 2 };
+
 /* How soon after a start a state is needed: as earlier sessions found, or as the list above says. */
-static bool state_known(const ZrGpuStates *s, uint64_t key, unsigned *second) {
+static StateRank state_known(const ZrGpuStates *s, uint64_t key, unsigned *second) {
     if (s->store.find(key, second))
-        return true;
+        return kOwnState;
     for (const KnownState &known : kKnownStates)
         if (known.key == key) {
             *second = known.second;
-            return true;
+            return s->no_session ? kOwnState : kListedState;
         }
-    return false;
+    return kOtherState;
 }
 
 /* A builder's thread: compiles what waits. The first one then writes the file whenever it is handed over. They give way to
  * the threads of the game, but share the memory with them: three at work took a quarter of the pictures of an event scene,
- * one a tenth of a field's. So the others help with what is known to be drawn with, some seconds, and leave the rest to the
- * first one, which goes on with it while little is drawn (quiet). A state of the rest that is drawn with before that is
- * compiled there and then, and known from the next start on. */
+ * one a tenth of a field's or a battle's. So all of them go through what earlier sessions drew with, some seconds. What only
+ * the list of the game's places names they compile together while little is drawn (quiet: the logos, the title, a loading
+ * screen), and during play the first one does alone, with pauses. The rest it compiles while little is drawn. A state that
+ * is drawn with before its turn is compiled there and then, and among the first from the next start on. */
 static void states_build(ZrGpuDevice *d, ZrGpuStates *s, std::fenv_t mode, bool writes) {
     zp_thread_set_name("states");
     std::fesetenv(&mode); /* what is compiled depends on it */
@@ -1962,25 +2037,45 @@ static void states_build(ZrGpuDevice *d, ZrGpuStates *s, std::fenv_t mode, bool 
     setpriority(PRIO_PROCESS, static_cast<id_t>(gettid()), 10);
 #endif
     const auto start = std::chrono::steady_clock::now();
-    bool told = false;
+    bool told = false, told_known = false;
     std::unique_lock<std::mutex> lock(s->mutex);
     while (!s->stop) {
+        if (writes && !s->to_write.empty()) {
+            /* Some kilobytes: whoever needs the mutex meanwhile waits less than a frame. */
+            ZrStateStore::write(s->store.path(), s->to_write);
+            s->to_write.clear();
+            continue;
+        }
         while (s->next < s->later.size() && s->later[s->next]->stage != ZrGpuStates::kWaits)
             s->next++;
         if (!writes && s->next >= s->known)
             break;
+        if (!writes && s->next >= s->own && !s->quiet) {
+            s->changed.wait(lock);
+            continue;
+        }
+        if (writes && !told_known && s->next >= s->known && s->known > 0 && s->being_built == 0) {
+            told_known = true;
+            zlog_write(log_channel(), ZLOG_INFO, "states: the %zu known ones are ready after %.0f s, %zu of them from sessions here",
+                       s->known, std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count(), s->own);
+        }
         if (s->next < s->known || (s->next < s->later.size() && s->quiet)) {
             ZrGpuStates::Later &one = *s->later[s->next];
             one.stage = ZrGpuStates::kBeingBuilt;
             s->being_built++;
+            const bool own = s->next < s->own;
             lock.unlock();
+            const auto begun = std::chrono::steady_clock::now();
             WGPURenderPipeline handle = build_render_pipeline_handle(d->device, one.prep);
+            const auto took = std::chrono::steady_clock::now() - begun;
             lock.lock();
             one.handle = handle;
             one.stage = ZrGpuStates::kBuilt;
             s->being_built--;
             s->built++;
             s->changed.notify_all();
+            if (!own)
+                s->changed.wait_for(lock, 3 * took, [s] { return s->stop || s->quiet; });
             continue;
         }
         if (!writes)
@@ -1989,12 +2084,6 @@ static void states_build(ZrGpuDevice *d, ZrGpuStates *s, std::fenv_t mode, bool 
             told = true;
             zlog_write(log_channel(), ZLOG_INFO, "states: the other %d were compiled while the game ran, %.0f s", s->built,
                        std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count());
-        }
-        if (!s->to_write.empty()) {
-            /* Some kilobytes: whoever needs the mutex meanwhile waits less than a frame. */
-            ZrStateStore::write(s->store.path(), s->to_write);
-            s->to_write.clear();
-            continue;
         }
         s->changed.wait(lock);
     }
@@ -2101,11 +2190,20 @@ static void compile_waiting(ZrGpuDevice *d, ZrGpuPipeline *p) {
         p->pipeline = at->second;
     } else {
         BuildTimer timer;
+        const auto start = std::chrono::steady_clock::now();
         p->pipeline = take_built(d->states, p->key);
-        if (!p->pipeline)
+        const bool was_built = p->pipeline != nullptr;
+        if (!was_built)
             p->pipeline =
                 build_render_pipeline_handle(d->device, *static_cast<const PreparedDrawPipeline *>(p->waiting.get()));
         d->handles[p->key] = p->pipeline;
+        const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
+        if (ms >= 5.0 && d->states->playing)
+            zlog_write(log_channel(), ZLOG_INFO, "states: a draw waited %.0f ms for %016llx, which was %s", ms,
+                       static_cast<unsigned long long>(p->key),
+                       was_built                            ? "being compiled"
+                       : d->states->by_key.count(p->key) ? "still to come"
+                                                            : "not thought of");
     }
     p->waiting.reset();
 }
@@ -7012,8 +7110,21 @@ int zr_gpu_warm_draw_programs(ZrGpuDevice *d, const ZrGpuWarmDesc *desc, bool (*
          * drivers. */
         bool by_store = false;
         if (d->states) {
-            std::vector<std::pair<unsigned, JobSpec>> all; /* the second it was first used in, and the state */
+            struct Ranked {
+                StateRank rank;
+                unsigned second; /* it was first used in */
+                JobSpec spec;
+            };
+            std::vector<Ranked> all;
+            const bool small = !desc->color_format;
+            const std::map<uint64_t, unsigned> stored = d->states->store.states();
+            /* A session that began with this target: one that changed to it in the middle, or that draws to small textures
+             * beside half floats, knows nothing of the start. */
+            d->states->no_session = std::none_of(stored.begin(), stored.end(), [small](const auto &one) {
+                return state_small(one.first) == small && one.second <= ZrGpuStates::kSoon;
+            });
             std::unordered_set<uint64_t> queued;
+            bool beside = false; /* a state of the textures beside a target of half floats, or of sessions with the other target */
             const auto queue_all = [&](const ZrGpuPipelineDesc &jdesc, const AboveDraw *above, int part, bool discards,
                                        int plain = kWhole) {
                 JobSpec spec;
@@ -7030,16 +7141,51 @@ int zr_gpu_warm_draw_programs(ZrGpuDevice *d, const ZrGpuWarmDesc *desc, bool (*
                 if (d->handles.count(spec.key) || !queued.insert(spec.key).second)
                     return;
                 unsigned second = UINT_MAX;
-                state_known(d->states, spec.key, &second);
-                all.emplace_back(second, spec);
+                StateRank rank = state_known(d->states, spec.key, &second);
+                if (beside && rank == kOwnState)
+                    rank = kListedState;
+                all.push_back({rank, second, spec});
             };
             for (const WarmEntry &entry : entries)
                 expand(entry, queue_all);
-            std::stable_sort(all.begin(), all.end(), [](const auto &a, const auto &b) { return a.first < b.first; });
+            /* The states that are known to be drawn with and that the list above does not think of: they are made from
+             * their keys. Without this each of them was compiled at its draw in every session. */
+            static const bool from_keys = zr_phone_way("ZOHAR_STATES_BY_KEY");
+            size_t by_key = all.size();
+            const auto queue_key = [&](uint64_t key, bool from_session) {
+                KeyedState state;
+                /* Those of half floats are of no use to a small target, and as many again. Small ones are drawn with beside
+                 * half floats too: what sessions drew with, after the others. */
+                beside = state_small(key) != small;
+                if ((beside && (small || !from_session)) || queued.count(key) || !state_of_key(key, &state) ||
+                    (state.desc.second && state.desc.second != 1 + d->level_rule))
+                    return;
+                AboveDraw above = {};
+                if (state.part == 3) {
+                    above = zero_clamp_above_op();
+                } else if (state.part != 0) {
+                    const AbovePlan plan = above_plan(state.desc);
+                    if (state.part > plan.count)
+                        return;
+                    above = plan.draws[state.part - 1];
+                }
+                queue_all(state.desc, state.part ? &above : nullptr, state.part, state.discards, state.plain);
+            };
+            if (from_keys) {
+                for (const auto &[key, second] : stored)
+                    queue_key(key, true);
+                for (const KnownState &known : kKnownStates)
+                    queue_key(known.key, false);
+            }
+            by_key = all.size() - by_key;
+            std::stable_sort(all.begin(), all.end(), [](const Ranked &a, const Ranked &b) {
+                return a.rank != b.rank ? a.rank < b.rank : a.second < b.second;
+            });
             size_t soon = 0;
-            while (soon < all.size() && soon < ZrGpuStates::kMostSoon && all[soon].first <= ZrGpuStates::kSoon)
+            while (soon < all.size() && soon < ZrGpuStates::kMostSoon && all[soon].rank == kOwnState &&
+                   all[soon].second <= ZrGpuStates::kSoon)
                 soon++;
-            by_store = soon > 0;
+            by_store = !all.empty() && all.front().rank != kOtherState;
             d->states->soon_total = static_cast<int>(soon);
             const auto prepare_spec = [&](const JobSpec &spec, PreparedDrawPipeline &prep) {
                 prepare_draw_pipeline(d, spec.desc, spec.has_above ? &spec.above : nullptr, spec.part, spec.discards, spec.plain,
@@ -7051,7 +7197,7 @@ int zr_gpu_warm_draw_programs(ZrGpuDevice *d, const ZrGpuWarmDesc *desc, bool (*
                 const size_t count = std::min<size_t>(soon - from, static_cast<size_t>(warm_threads) * 2u);
                 std::vector<ParallelJob> jobs(count);
                 for (size_t k = 0; k < count; k++)
-                    prepare_spec(all[from + k].second, jobs[k].prep);
+                    prepare_spec(all[from + k].spec, jobs[k].prep);
                 std::atomic<size_t> next_job{0};
                 std::vector<std::thread> workers;
                 for (unsigned w = 0; w < std::min<size_t>(warm_threads, count); w++)
@@ -7073,16 +7219,17 @@ int zr_gpu_warm_draw_programs(ZrGpuDevice *d, const ZrGpuWarmDesc *desc, bool (*
             if (by_store) {
                 for (size_t k = soon; k < all.size(); k++) {
                     auto later = std::make_unique<ZrGpuStates::Later>();
-                    prepare_spec(all[k].second, later->prep);
+                    prepare_spec(all[k].spec, later->prep);
                     d->states->by_key.emplace(later->prep.key, later.get());
                     d->states->later.push_back(std::move(later));
-                    d->states->known += all[k].first != UINT_MAX ? 1 : 0;
+                    d->states->own += all[k].rank == kOwnState ? 1 : 0;
+                    d->states->known += all[k].rank != kOtherState ? 1 : 0;
                 }
                 zlog_write(log_channel(), ZLOG_INFO,
                            "states: %zu that earlier sessions needed at once compiled in %.0f ms, %zu others follow while the "
-                           "game runs, %zu of them known",
+                           "game runs, %zu of them known; %zu were made from their keys",
                            soon, std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count(),
-                           all.size() - soon, d->states->known);
+                           all.size() - soon, d->states->known, by_key);
             }
         }
         const size_t wave_job_target = between ? static_cast<size_t>(warm_threads) * 2u : SIZE_MAX;
