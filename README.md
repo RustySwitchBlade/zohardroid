@@ -32,8 +32,9 @@ An unofficial Android fork of [Project Zohar](https://github.com/OpokXeno/projec
 | Phone | Episode&nbsp;I |
 |---|---|
 | **Pixel 8 Pro** | Playable. This is the phone I test on most |
-| **Samsung Galaxy Note 20 5G** | Runs for a player with a custom graphics driver (Turnip) and all graphics settings on, at about 16 pictures a second at 720p. The [crash at the start](https://github.com/RustySwitchBlade/zohardroid/issues/2) in 0.4.3-android10 is fixed since android11 |
-| **Umidigi A3S**, 2 GB of memory | Most places I tried run at the game's own 30 pictures a second, and at 50 to 60 with *Frame rate* set to 60. Cutscenes with many effects are slower |
+| **Samsung Galaxy Note 20 5G** | Runs for a player with a custom graphics driver (Turnip), at 44 to 57 pictures a second in android15, depending on the settings. The [crash at the start](https://github.com/RustySwitchBlade/zohardroid/issues/2) in 0.4.3-android10 is fixed since android11 |
+| **Samsung Galaxy Note 20 Ultra 5G** | Playable for a player, at 40 to 60 pictures a second with an earlier version. Now and then [a few seconds of lag](https://github.com/RustySwitchBlade/zohardroid/issues/6) around the drill mini-game in android15 |
+| **Umidigi A3S**, 2 GB of memory | Most places I tried run at the game's own 30 pictures a second, and at 55 to 60 with *Frame rate* set to 60. Cutscenes with many effects are slower |
 
 Have you tried another phone or a handheld? [Tell me how it runs](https://github.com/RustySwitchBlade/zohardroid/issues).
 
@@ -42,17 +43,17 @@ Have you tried another phone or a handheld? [Tell me how it runs](https://github
 | | |
 |---|---|
 | **On a phone** | Converting a whole real disc, also from a packed file. The title screen, loading a save, walking in the first scene, movies with sound, and half an hour of battles and changing places without a break |
-| **Only on an emulator** | The converted game on an SD card |
+| **By a player** | The converted game on an SD card, a PS4 controller, and unlocking RetroAchievements |
 | **Known not to work well** | On the Umidigi A3S, ambient occlusion and glow stop the game, so leave them off there. In a very long session, Android could close the app because its memory grows |
-| **Not tried yet** | The whole story of Episode I, Episodes II and III, real gamepads, handhelds, signing in to RetroAchievements, and game data on a USB drive |
+| **Not tried yet** | The whole story of Episode I, Episodes II and III, handhelds, and game data on a USB drive |
 
 ## What this fork adds
 
 | | |
 |---|---|
-| **Touch controls** | Buttons that you can move and resize, and that fade out when you don't use them. Menus made for tapping |
+| **Touch controls** | Buttons that you can move, resize, make see-through or hide, and that fade out when you don't use them. Sticks that come to your finger, if you like. Menus made for tapping |
 | **Converting on the phone** | Your disc is converted right on the phone, without a computer. Packed discs (`.7z`, `.zip`) work too |
-| **Steady 60 fps** | Off by default. Runs the game at 60 fps and, at higher resolutions such as 1080p, lowers the resolution when your phone can't keep up |
+| **Steady 60 fps** | Off by default. Runs the game at 60 fps and, when your phone can't keep up, lowers the resolution and then turns effects off until there is room again |
 | **Faster drawing** | Makes slow phones much faster. You can turn it off under **Settings > Graphics** |
 | **Sharp letters** | Episode I's dialogue, subtitles and menus with high-resolution letters, from 720p on. You can turn them off under **Settings > Graphics** |
 | **Moving your saves** | Back up all saves to one `.zip`, and import them on another phone |
@@ -80,12 +81,30 @@ To update, install the new `.apk` over the old one. Your game data, saves and se
 
 ## What's new
 
-**0.4.3-android15**
+**0.5.0-android16**
+
+- **Fixed: the game could freeze when a movie started.** If you had left the game for a while, the sound sometimes didn't come back, and the next movie then waited for it forever. Now the sound restarts by itself, and movies never wait for it.
+- **Faster on slow phones.** On my Umidigi A3S with *Frame rate* set to 60, walking around now averages about 58 pictures a second and battles about 57. In the cutscene I measured, the slowest part went from 17 to about 30.
+- **More choices for the touch controls.** Under *Settings > Controls > Move, resize and hide the buttons* you can now hide any control, make it as small as 30 % and set how clear it is, down to invisible. With *Floating sticks* on, the stick comes to wherever your finger lands.
+- **Larger achievement messages.** They were tiny on a phone. *Settings > Achievements > Notification size* goes from 50 to 300 %.
+- **Steady 60 fps does more.** When lowering the resolution isn't enough, it now also turns effects off one at a time, ambient occlusion first, and turns them back on when your phone has room again. It works at 480p and lower too.
+- **Less work for the processor with ambient occlusion on,** when *Model vertices* is set to *precise*.
+- **The FPS display tells you more.** The GPU number used to leave out part of the work. The display now also says when battery saver is on or your phone is hot, because both slow the game down.
+- **Fixed: short hangs on phones that send key presses by themselves.** My Umidigi does that, most likely when I touch its fingerprint sensor. Each time, the game stopped for about half a second.
+- **Achievements:** the app can now read how much damage an attack did, which it couldn't before. If there are achievements it can't check, it tells you how many when the game starts.
+- **Pied Piper:** the app now mentions that JoiPlay can run the download on your phone.
+- **If you report a problem,** the log now says what caused each stutter.
+- **Everything from [Project Zohar 0.5.0](https://github.com/OpokXeno/project-zohar/releases/tag/0.5.0)**, except its Flash player for *A Missing Year*. One fix you may notice: opening the menu or an automatic save no longer holds up the game at a high resolution.
+
+Older versions:
+
+<details>
+<summary>0.4.3-android15</summary>
 
 - Faster on slow phones. On my Umidigi A3S with *Frame rate* set to 60, the walking parts of Episode I that I tried now run at 50 to 60 pictures a second, and the first battle at about 50. With android13 they had 30 to 46. Cutscenes with many effects are still slower, 30 to 40 in the one I measured. **Settings > Graphics > Faster drawing** turns this off as well.
 - Sharp letters for Episode I's dialogue, subtitles and menus when *Internal resolution* is 720p or higher. The app draws them on your phone. Numbers, headings and the names of attacks in battle still look as before. You can turn it off: **Settings > Graphics > Sharp letters**.
 
-Older versions:
+</details>
 
 <details>
 <summary>0.4.3-android14</summary>
@@ -181,7 +200,7 @@ For questions, or to tell others how it runs on your phone, join the [Zohardroid
 
 ## Credits and license
 
-Zohardroid is a fork of [Project Zohar](https://github.com/OpokXeno/project-zohar) 0.4.3. The decompilation and the PC port are the work of the Project Zohar contributors, who had no part in the Android version. Only the Android changes were made here. If you want to play on a computer, get the original.
+Zohardroid is a fork of [Project Zohar](https://github.com/OpokXeno/project-zohar) 0.5.0. The decompilation and the PC port are the work of the Project Zohar contributors, who had no part in the Android version. Only the Android changes were made here. If you want to play on a computer, get the original.
 
 Both are under the MIT License, see [LICENSE](LICENSE). Third-party components keep their own licenses, listed in [licenses/README.md](licenses/README.md).
 

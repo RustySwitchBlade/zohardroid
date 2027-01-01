@@ -1,5 +1,5 @@
 /* The draw states of Episode I at the original's picture (kKnownStates of zr_gpu.cpp): the key (pipeline_handle_key) and
- * how soon after the start it is needed, in seconds. The most used come first. Collected from the files game.states of 114
+ * how soon after the start it is needed, in seconds. The most used come first. Collected from the files game.states of 270
  * places, scenes and battles (ZOHAR_STATE_STORE=1 with ZOHAR_PHONE_WAYS=1 on a computer). When the keys change with
  * ZrGpuPipelineDesc or the short programs, it is of no use until it is collected anew: a first start then compiles
  * everything. */
@@ -41,3 +41,8 @@
     {0x8000951cbc000009ull, 60}, {0x8000dee57c000009ull, 60}, {0x9000a6a57c000009ull, 60},
     /* The sharp letters (video.sharp_text), which are drawn at 720 lines and more. */
     {0x0000005d5c000008ull, 60}, {0x0000aca15c000008ull, 60}, {0x0000ac9e8c000008ull, 60},
+    /* Found in all 181 events, the field places, battles and mini-games with 0.5.0-android16. */
+    {0x2000007904000001ull, 60}, {0x2000007904000009ull, 60}, {0x000000008c000001ull, 60}, {0x000000008c000009ull, 60}, {0x80008e655c000001ull, 60},
+    {0x80008e655c000009ull, 60}, {0x80008e637c000001ull, 60}, {0x80008e637c000009ull, 60}, {0x00008e088c000002ull, 60}, {0x00008e088c00000aull, 60},
+    {0x00008e097c000004ull, 60}, {0x00008e097c00000cull, 60}, {0x0000a6697c000001ull, 60}, {0x0000a6697c000009ull, 60}, {0x0000005b7c000001ull, 60},
+    {0x0000005b7c000009ull, 60}, {0x8000954d7c000001ull, 60}, {0x8000954d7c000009ull, 60},
