@@ -1800,6 +1800,8 @@ int app_run_session(const AppArgs &args) {
         overrides.push_back("video.backend=" + args.backend);
     DisplayOverrides overridden;
     display_apply_overrides(settings, overrides, &overridden, s.log);
+    /* Before anything asks for one of its ways: each keeps its first answer. */
+    display_faster_drawing(display_options);
     /* The interface language now, so that every failure below has its text in it (ui_start
      * follows its changes later). */
     ui_apply_language(zcfg_get_string(ui_options.language), s.log);
@@ -1809,8 +1811,11 @@ int app_run_session(const AppArgs &args) {
     const uint64_t resident_before_packs = perf_resident_kib();
     ZfsSystem *files = zfs_create(2);
     /* A phone reads and unpacks a megabyte in a tenth of a picture: what a battle or a room takes again stays. */
-    if (zr_phone_way("ZOHAR_KEEP_FILES"))
-        zfs_keep_twins(files, size_t{48} << 20, zr_phone_way("ZOHAR_FILES_AHEAD"));
+    if (zr_phone_way("ZOHAR_KEEP_FILES")) {
+        const bool ahead = zr_phone_way("ZOHAR_FILES_AHEAD");
+        zfs_keep_twins(files, size_t{48} << 20, ahead);
+        zlog_write(s.log, ZLOG_INFO, "files: the last 48 MB stay in memory%s", ahead ? ", and some are read ahead" : "");
+    }
     zfs_set_reads_complete_at_poll(files, args.step);
     std::string pack = args.pack.empty() ? app_pack_path(game, settings) : args.pack;
     int mounted = zfs_mount_pack(files, pack.c_str(), 0, nullptr);
@@ -1892,7 +1897,6 @@ int app_run_session(const AppArgs &args) {
 
     ZpWindowDesc desc = {};
     desc.title = kProgramName;
-    display_faster_drawing(display_options);
     display_window_desc(display_options, &desc);
     desc.hidden = args.hidden;
     s.window = zp_window_create(&desc);

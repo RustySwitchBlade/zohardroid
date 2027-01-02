@@ -84,17 +84,18 @@ To update, install the new `.apk` over the old one. Your game data, saves and se
 **0.5.0-android16**
 
 - **Fixed: the game could freeze when a movie started.** If you had left the game for a while, the sound sometimes didn't come back, and the next movie then waited for it forever. Now the sound restarts by itself, and movies never wait for it.
-- **Faster on slow phones.** On my Umidigi A3S with *Frame rate* set to 60, walking around now averages about 58 pictures a second and battles about 57. In the cutscene I measured, the slowest part went from 17 to about 30.
-- **More choices for the touch controls.** Under *Settings > Controls > Move, resize and hide the buttons* you can now hide any control, make it as small as 30 % and set how clear it is, down to invisible. With *Floating sticks* on, the stick comes to wherever your finger lands.
+- **Faster on slow phones.** On my Umidigi A3S with *Frame rate* set to 60, walking around and battles now average about 55 to 57 pictures a second. In the cutscene I measured, the slowest part went from 17 to about 30.
+- **Fewer stutters around battles on slow phones.** What a battle and the place after it need now stays in memory, and the shaders your phone has needed before are ready early. In the battle I measured on my Umidigi, there were 2 to 6 stutters at the start instead of 5 to 8 (only a few tries), and the one at the end is gone.
+- **More choices for the touch controls.** Under *Settings > Controls > Move, resize and hide the buttons* you can now hide any control except the symbol that opens the settings, make it as small as 30 % and set how clear it is, down to invisible. With *Floating sticks* on, the stick comes to wherever your finger lands.
 - **Larger achievement messages.** They were tiny on a phone. *Settings > Achievements > Notification size* goes from 50 to 300 %.
-- **Steady 60 fps does more.** When lowering the resolution isn't enough, it now also turns effects off one at a time, ambient occlusion first, and turns them back on when your phone has room again. It works at 480p and lower too.
-- **Less work for the processor with ambient occlusion on,** when *Model vertices* is set to *precise*.
+- **Steady 60 fps does more.** When lowering the resolution isn't enough, it now also turns effects off, ambient occlusion first, and brings them back one at a time when your phone has room again. It works at 480p and lower too.
+- **Less work for the processor with ambient occlusion on,** when *Model vertices* is set to *precise*, and *Lighting* and *Shadows* to the original.
 - **The FPS display tells you more.** The GPU number used to leave out part of the work. The display now also says when battery saver is on or your phone is hot, because both slow the game down.
 - **Fixed: short hangs on phones that send key presses by themselves.** My Umidigi does that, most likely when I touch its fingerprint sensor. Each time, the game stopped for about half a second.
 - **Achievements:** the app can now read how much damage an attack did, which it couldn't before. If there are achievements it can't check, it tells you how many when the game starts.
 - **Pied Piper:** the app now mentions that JoiPlay can run the download on your phone.
-- **If you report a problem,** the log now says what caused each stutter.
-- **Everything from [Project Zohar 0.5.0](https://github.com/OpokXeno/project-zohar/releases/tag/0.5.0)**, except its Flash player for *A Missing Year*. One fix you may notice: opening the menu or an automatic save no longer holds up the game at a high resolution.
+- **If you report a problem,** the log now says what most likely caused the longer stutters.
+- **Everything from [Project Zohar 0.5.0](https://github.com/OpokXeno/project-zohar/releases/tag/0.5.0)**, except two things: its Flash player for *A Missing Year*, and softer edges around blurred backgrounds at higher resolutions, which stay off while *Faster drawing* is on. One fix you may notice: opening the menu or an automatic save holds up the game much less at a high resolution.
 
 Older versions:
 
